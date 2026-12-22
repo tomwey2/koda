@@ -322,27 +322,42 @@ async def test_cleankoda_sse_reconnect_persists_last_event_id_without_duplicates
 
     def ck_handler(request: httpx.Request) -> httpx.Response:
         nonlocal call_count
-        if request.url.path == "/api/v1/events":
+        if request.url.path == "/api/v1/tasks/t1/stream":
             call_count += 1
             last_id = request.headers.get("Last-Event-ID")
             received_headers.append(last_id)
             if call_count == 1:
                 body = (
-                    'id: ck-1\nevent: task.started\ndata: {"task_id":"t1"}\n\n'
-                    'id: ck-2\nevent: task.progress\ndata: {"task_id":"t1","step":1}\n\n'
+                    'id: 1\nevent: sandbox.claimed\ndata: {"task_id":"t1"}\n\n'
+                    'id: 2\nevent: tool.started\ndata: {"task_id":"t1","tool":"fs.read"}\n\n'
                 )
             else:
-                # Even if upstream replays ck-2 or sends strictly newer ck-3, Koda deduplicates
+                # Even if upstream replays 2 or sends strictly newer 3, Koda deduplicates
                 body = (
-                    'id: ck-2\nevent: task.progress\ndata: {"task_id":"t1","step":1}\n\n'
-                    'id: ck-3\nevent: task.completed\ndata: {"task_id":"t1"}\n\n'
+                    'id: 2\nevent: tool.started\ndata: {"task_id":"t1","tool":"fs.read"}\n\n'
+                    'id: 3\nevent: task.completed\ndata: {"task_id":"t1"}\n\n'
                 )
             return httpx.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
                 content=body.encode(),
             )
-        return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/health":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "backend": "DockerSandboxDriver",
+                    "isolation_level": "hardened_docker",
+                },
+            )
+        if request.url.path == "/api/v1/tasks":
+            return httpx.Response(200, json=[{"task_id": "t1", "status": "completed"}])
+        if request.url.path == "/api/v1/pool":
+            return httpx.Response(200, json={"warm_ready": 2, "active_assigned": 0})
+        if request.url.path == "/api/v1/audit":
+            return httpx.Response(200, json=[{"decision": "ALLOW"}, {"decision": "DENY"}])
+        return httpx.Response(404)
 
     transport = httpx.MockTransport(ck_handler)
     try:
@@ -359,18 +374,25 @@ async def test_cleankoda_sse_reconnect_persists_last_event_id_without_duplicates
                 flowkoda=flowkoda,
             )
 
-            count1 = await observer.consume_cleankoda_sse_once()
-            assert count1 == 2
-            assert await repo.get_stream_cursor("cleankoda") == "ck-2"
+            snap = await cleankoda.snapshot()
+            assert snap.health.status == "ok"
+            assert "hardened_docker" in (snap.health.detail or "")
+            assert snap.summary["pool"]["warm_ready"] == 2
+            assert snap.summary["policy_denials"] == 1
 
-            count2 = await observer.consume_cleankoda_sse_once()
+            cursor_key = KodaObserver.task_cursor_source("t1")
+            count1 = await observer.consume_cleankoda_task_sse_once("t1")
+            assert count1 == 2
+            assert await repo.get_stream_cursor(cursor_key) == "2"
+
+            count2 = await observer.consume_cleankoda_task_sse_once("t1")
             assert count2 == 1
-            assert received_headers == [None, "ck-2"]
-            assert await repo.get_stream_cursor("cleankoda") == "ck-3"
+            assert received_headers == [None, "2"]
+            assert await repo.get_stream_cursor(cursor_key) == "3"
 
             cockpit = await broker.xread(COCKPIT_EVENTS_STREAM, "0-0", block_ms=10)
             sse_ids = [json.loads(entry.fields["payload"])["data"]["sse_id"] for entry in cockpit]
-            assert sse_ids == ["ck-1", "ck-2", "ck-3"]
+            assert sse_ids == ["1", "2", "3"]
     finally:
         await repo.close()
 
@@ -449,5 +471,92 @@ async def test_proposal_approval_api_enqueues_and_executes_once(
             assert captured_calls[0]["idempotency_key"] == prop.idempotency_key
             assert captured_calls[0]["body"]["by"] == "tom"
             assert captured_calls[0]["body"]["metadata"]["via"] == "koda"
+    finally:
+        await repo.close()
+
+
+async def test_flowkoda_facade_contract_observer_sync_to_overview(
+    owner_headers: dict[str, str],
+) -> None:
+    settings = KodaSettings(
+        db_path=":memory:",
+        api_token="test-owner-token",  # type: ignore[arg-type]
+    )
+    repo = KodaRepository(":memory:")
+    await repo.initialize()
+    broker = InMemoryStreamBroker()
+    app = create_app(settings=settings, repo=repo, broker=broker)
+
+    def fk_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "restate": "ok",
+                    "postgres": "ok",
+                    "plugins": ["RmaClaimWorkflow"],
+                },
+            )
+        if request.url.path == "/api/v1/workflows":
+            return httpx.Response(
+                200,
+                json={
+                    "plugins": ["RmaClaimWorkflow"],
+                    "items": [
+                        {
+                            "workflow": "RmaClaimWorkflow",
+                            "key": "RMA-DEMO-HITL-1",
+                            "stage": "pending_approval",
+                            "customer_message": "untrusted text must be stripped",
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/api/v1/approvals/pending":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "workflow": "RmaClaimWorkflow",
+                            "key": "RMA-DEMO-HITL-1",
+                            "stage": "pending_approval",
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/v1/audit/verify":
+            return httpx.Response(200, json={"valid": True, "entries_checked": 12})
+        return httpx.Response(404)
+
+    fk_transport = httpx.MockTransport(fk_handler)
+    ck_transport = httpx.MockTransport(lambda _req: httpx.Response(503))
+    api_transport = httpx.ASGITransport(app=app)
+    try:
+        async with (
+            httpx.AsyncClient(transport=fk_transport, base_url="http://flowkoda.test") as fk_http,
+            httpx.AsyncClient(transport=ck_transport, base_url="http://cleankoda.test") as ck_http,
+            httpx.AsyncClient(transport=api_transport, base_url="http://koda.test") as client,
+        ):
+            observer = KodaObserver(
+                repo=repo,
+                broker=broker,
+                cleankoda=CleanKodaConnector("http://cleankoda.test", client=ck_http),
+                flowkoda=FlowKodaConnector("http://flowkoda.test", client=fk_http),
+            )
+            await observer.sync_snapshots_once()
+
+            ov = (await client.get("/api/v1/overview", headers=owner_headers)).json()
+            fk_snap = ov["agents"]["flowkoda"]
+            assert fk_snap["health"]["status"] == "ok"
+            assert "1 workflow plugin" in fk_snap["health"]["detail"]
+            assert fk_snap["summary"]["plugins"] == ["RmaClaimWorkflow"]
+            assert len(fk_snap["summary"]["pending_approvals"]) == 1
+            assert fk_snap["summary"]["audit_chain"]["valid"] is True
+            assert fk_snap["summary"]["audit_chain"]["entries_checked"] == 12
+            assert (
+                fk_snap["summary"]["workflows"][0]["customer_message"] == "[OMITTED_UNTRUSTED_TEXT]"
+            )
     finally:
         await repo.close()

@@ -51,7 +51,7 @@ class KodaSettings(BaseSettings):
     llm_daily_budget_usd: float = 5.0
 
     # Downstream Connectors
-    cleankoda_base_url: str = "http://127.0.0.1:8787"
+    cleankoda_base_url: str = "http://127.0.0.1:8000"
     cleankoda_api_token: SecretStr = SecretStr("")
     flowkoda_base_url: str = "http://127.0.0.1:8788"
     flowkoda_api_token: SecretStr = SecretStr("")

@@ -271,6 +271,17 @@ export function App() {
           <div className="cards">
             {["cleankoda", "flowkoda"].map((agentId) => {
               const snap = overview?.agents[agentId];
+              const summary = snap?.summary ?? {};
+              const workflows = Array.isArray(summary.workflows) ? summary.workflows : [];
+              const pendingApprovals = Array.isArray(summary.pending_approvals)
+                ? summary.pending_approvals
+                : [];
+              const tasks = Array.isArray(summary.tasks) ? summary.tasks : [];
+              const auditChain =
+                summary.audit_chain && typeof summary.audit_chain === "object"
+                  ? (summary.audit_chain as { valid?: boolean; entries_checked?: number })
+                  : null;
+
               return (
                 <div key={agentId} className="card">
                   <div className="card-head">
@@ -280,6 +291,38 @@ export function App() {
                     </span>
                   </div>
                   <p className="muted">{snap?.health.detail ?? "Observer not synced yet"}</p>
+                  {snap?.health.reachable && agentId === "flowkoda" && (
+                    <div className="metrics">
+                      <span className="pill">Workflows: {workflows.length}</span>
+                      <span className="pill">Pending Approvals: {pendingApprovals.length}</span>
+                      {auditChain && typeof auditChain.valid === "boolean" && (
+                        <span className={`pill ${auditChain.valid ? "pill-ok" : "pill-degraded"}`}>
+                          Audit: {auditChain.valid ? "valid" : "BROKEN"}
+                          {typeof auditChain.entries_checked === "number"
+                            ? ` (${auditChain.entries_checked})`
+                            : ""}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {snap?.health.reachable && agentId === "cleankoda" && (
+                    <div className="metrics">
+                      <span className="pill">Tasks: {tasks.length}</span>
+                      {typeof summary.pool === "object" && summary.pool !== null && (
+                        <span className="pill">
+                          Warm Pool:{" "}
+                          {String((summary.pool as { warm_ready?: number }).warm_ready ?? 0)} ready
+                        </span>
+                      )}
+                      {typeof summary.policy_denials === "number" && (
+                        <span
+                          className={`pill ${summary.policy_denials > 0 ? "pill-degraded" : "pill-ok"}`}
+                        >
+                          Policy Denials: {summary.policy_denials}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}

@@ -83,11 +83,20 @@ class FlowKodaConnector:
         try:
             resp = await client.get(self.HEALTH_PATH, headers=self._headers())
             if resp.status_code < 400:
+                detail = "FlowKoda facade reachable"
+                try:
+                    data = resp.json()
+                    if isinstance(data, dict):
+                        plugins = data.get("plugins")
+                        if isinstance(plugins, list) and plugins:
+                            detail = f"Online ({len(plugins)} workflow plugin(s))"
+                except ValueError:
+                    pass
                 return AgentHealth(
                     agent_id=self.agent_id,
                     reachable=True,
                     status="ok",
-                    detail="FlowKoda facade reachable",
+                    detail=detail,
                     checked_at=utc_now(),
                 )
             return AgentHealth(
@@ -138,13 +147,21 @@ class FlowKodaConnector:
 
     async def snapshot(self) -> AgentSnapshot:
         agent_health = await self.health()
-        summary: dict[str, Any] = {"pending_approvals": [], "workflows": []}
+        summary: dict[str, Any] = {
+            "plugins": [],
+            "pending_approvals": [],
+            "workflows": [],
+            "audit_chain": None,
+        }
         if agent_health.reachable:
             approvals = await self.list_pending_approvals()
             workflows = await self.list_workflows()
+            audit = await self.verify_audit_chain()
             summary = {
+                "plugins": workflows.get("plugins", []),
                 "pending_approvals": approvals.get("items", approvals.get("approvals", [])),
                 "workflows": workflows.get("items", workflows.get("workflows", [])),
+                "audit_chain": audit,
             }
         return AgentSnapshot(
             agent_id=self.agent_id,

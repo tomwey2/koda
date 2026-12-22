@@ -136,34 +136,39 @@ The Orchestrator Agent's tool registry MUST ONLY bind:
 
 ## 4. CleanKoda Adapter Contract (`cleankoda --serve`)
 
-CleanKoda runs as a standalone **HTTP + Resumable SSE Control-Plane Gateway**.
+CleanKoda runs as a standalone **HTTP + Resumable SSE Control-Plane Gateway** (`cleankoda --serve --host 127.0.0.1 --port 8000`).
 
-### 4.1 Connection & Resumability Model
+### 4.1 Verified Connection & Resumability Model
 
 - **Configuration:**
-  - `KODA_CLEANKODA_BASE_URL` (e.g., `http://127.0.0.1:8787`)
-  - `KODA_CLEANKODA_API_TOKEN` (optional bearer token if configured)
-- **Resumable SSE Ingestion (inside `koda-observer`):**
-  - `koda-observer` holds a persistent SSE subscription to CleanKoda's event endpoint.
-  - Every processed SSE `id` is durably persisted in Koda's `stream_cursors` table (`source = "cleankoda"`).
-  - On disconnect or restart, `koda-observer` reconnects with exponential backoff + jitter, passing `Last-Event-ID: <persisted_cursor>`.
-  - If the upstream gateway rejects an expired cursor (e.g., `410 Gone`), `koda-observer` logs a gap warning, performs a full HTTP snapshot resync, and resumes from the new stream tip.
+  - `KODA_CLEANKODA_BASE_URL` (default `http://127.0.0.1:8000`)
+  - `KODA_CLEANKODA_API_TOKEN` (optional `Authorization: Bearer <token>` matching `CLEANKODA_API_TOKEN`)
+- **Verified Routes (from `cleankoda/src/cleankoda/control_plane/api/app.py`):**
+  - `GET /health` — readiness probe (`status`, `version`, `backend`, `isolation_level`, `network_policy`, `pool`)
+  - `GET /api/v1/tasks` — list recent `TaskSnapshot` records (`?limit=50`)
+  - `GET /api/v1/tasks/{task_id}` — detailed `TaskSnapshot` (`status`, `output_text`, `added_files`, `modified_files`, `deleted_files`, `unified_diff`, `sandbox_destroyed`)
+  - `GET /api/v1/tasks/{task_id}/stream` — **per-task Resumable SSE** (`Last-Event-ID: <seq>` or `?after_seq=<seq>`)
+  - `GET /api/v1/pool` — live `PoolStats` (`warm_ready`, `active_assigned`, `warm_claims`, `cold_boots`)
+  - `GET /api/v1/audit` — recent Policy Engine `ALLOW`/`DENY` audit records (`?limit=50&sandbox_id=...`)
+  - `POST /api/v1/tasks` (`202 Accepted`, HITL proposal execution only) — body `{prompt, seed_files, provider, model, max_tool_iterations}`
+  - `POST /api/v1/tasks/{task_id}/cancel` (HITL proposal execution only)
+- **Resumable Per-Task SSE Ingestion (inside `koda-observer`):**
+  - `koda-observer` syncs CleanKoda health, tasks, pool stats, and policy audit entries, and attaches a per-task Resumable SSE follower to active tasks (`/api/v1/tasks/{task_id}/stream`).
+  - Every processed SSE `id` is durably persisted in Koda's `stream_cursors` table (`source = "cleankoda:task:{task_id}"`).
+  - On reconnect, `koda-observer` passes `Last-Event-ID: <persisted_cursor>` and deduplicates any overlapping event IDs.
   - Normalized CleanKoda events are published onto `koda:events:cockpit`.
 
 ### 4.2 Capability Mapping
 
 | Scope | Capability | Purpose in Koda |
 | :--- | :--- | :--- |
-| `READ` | `cleankoda.health` | Gateway liveness & worker status |
-| `READ` | `cleankoda.list_tasks` | List active, queued, completed, or failed coding sessions/tasks |
-| `READ` | `cleankoda.get_task` | Detailed task metadata, current step, status, timestamps |
-| `READ` | `cleankoda.get_diff_summary` | Changed files, diff stats, and bounded patch preview |
-| `READ` | `cleankoda.get_test_results` | Lint/typecheck/test pass-fail status and failure excerpts |
-| `PROPOSE_ONLY` | `cleankoda.create_task` | Propose dispatching a new coding task (repo, branch/base, goal, acceptance criteria) |
-| `PROPOSE_ONLY` | `cleankoda.cancel_task` | Propose stopping a stuck or runaway coding task |
-
-> **Contract Verification Prerequisite (Before Phase 1 Coding):**
-> Confirm the exact route paths, auth header format, JSON payloads, and SSE event type names exposed by `cleankoda --serve` (e.g., OpenAPI spec or gateway router source) so `src/koda/connectors/cleankoda.py` maps 1:1 without guesswork.
+| `READ` | `cleankoda.health` | Gateway liveness, isolation level, and backend status |
+| `READ` | `cleankoda.list_tasks` | List active, queued, completed, or failed coding tasks |
+| `READ` | `cleankoda.get_task` | Detailed `TaskSnapshot`, harvested files, and unified diff |
+| `READ` | `cleankoda.get_pool_stats` | Warm Pool and sandbox lifecycle telemetry |
+| `READ` | `cleankoda.list_audit` | Recent Control Plane Policy Engine `ALLOW`/`DENY` records |
+| `PROPOSE_ONLY` | `cleankoda.create_task` | Propose submitting a new coding task (`prompt`, optional `seed_files`, `provider`, `model`) |
+| `PROPOSE_ONLY` | `cleankoda.cancel_task` | Propose cancelling a running coding task (`task_id`) |
 
 ---
 
@@ -173,9 +178,9 @@ FlowKoda is a durable business-workflow engine (Restate + PostgreSQL + hash-chai
 
 ### 5.1 Transport Options
 
-The `FlowKodaConnector` abstracts the transport so Phase 1 can start cleanly and evolve without changing Koda Core:
-- **Preferred:** Thin local HTTP / MCP read-control facade exposed by FlowKoda (binding localhost / internal Podman network).
-- **Fallback (Phase 1 bootstrap):** Subprocess adapter invoking `flowkoda` CLI JSON commands (`status`, `verify-audit`, `approve`, `run`) on the same host when running co-located.
+The `FlowKodaConnector` talks to FlowKoda's local Read/Control HTTP facade (default `http://127.0.0.1:8788`, binding localhost / internal Podman network).
+
+- **Full HTTP JSON Contract:** See [docs/contracts/flowkoda-facade.md](contracts/flowkoda-facade.md) for exact routes, request/response schemas, `Idempotency-Key` headers, and untrusted-text rules.
 
 ### 5.2 Capability Mapping
 
