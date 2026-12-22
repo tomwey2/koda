@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -145,14 +146,17 @@ class KodaRepository:
     def __init__(self, db_path: str) -> None:
         self._db_path = db_path
         self._conn: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
 
     async def initialize(self) -> None:
-        """Open SQLite connection and ensure schema exists."""
+        """Open SQLite connection with WAL + busy_timeout for multi-process access."""
         if self._db_path != ":memory:":
             Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = await aiosqlite.connect(self._db_path)
+        self._conn = await aiosqlite.connect(self._db_path, timeout=15.0)
         self._conn.row_factory = aiosqlite.Row
         await self._conn.execute("PRAGMA journal_mode=WAL;")
+        await self._conn.execute("PRAGMA synchronous=NORMAL;")
+        await self._conn.execute("PRAGMA busy_timeout=15000;")
         await self._conn.execute("PRAGMA foreign_keys=ON;")
         await self._conn.executescript(_SCHEMA_SQL)
         await self._conn.commit()
@@ -180,21 +184,23 @@ class KodaRepository:
 
     async def create_session(self, session: SessionRecord) -> SessionRecord:
         conn = self._require_conn()
-        await conn.execute(
-            """
-            INSERT INTO sessions (id, title, channel, external_thread_id, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                session.id,
-                session.title,
-                session.channel,
-                session.external_thread_id,
-                session.created_at.isoformat(),
-                session.updated_at.isoformat(),
-            ),
-        )
-        await conn.commit()
+        async with self._write_lock:
+            await conn.execute(
+                """
+                INSERT INTO sessions (
+                    id, title, channel, external_thread_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session.id,
+                    session.title,
+                    session.channel,
+                    session.external_thread_id,
+                    session.created_at.isoformat(),
+                    session.updated_at.isoformat(),
+                ),
+            )
+            await conn.commit()
         return session
 
     async def get_session(self, session_id: str) -> SessionRecord | None:
@@ -233,27 +239,28 @@ class KodaRepository:
 
     async def add_message(self, message: MessageRecord) -> MessageRecord:
         conn = self._require_conn()
-        await conn.execute(
-            """
-            INSERT INTO messages (
-                id, session_id, run_id, role, content, tool_summaries_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                message.id,
-                message.session_id,
-                message.run_id,
-                message.role,
-                message.content,
-                json.dumps(redact_secrets(message.tool_summaries)),
-                message.created_at.isoformat(),
-            ),
-        )
-        await conn.execute(
-            "UPDATE sessions SET updated_at = ? WHERE id = ?",
-            (utc_now().isoformat(), message.session_id),
-        )
-        await conn.commit()
+        async with self._write_lock:
+            await conn.execute(
+                """
+                INSERT INTO messages (
+                    id, session_id, run_id, role, content, tool_summaries_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    message.id,
+                    message.session_id,
+                    message.run_id,
+                    message.role,
+                    message.content,
+                    json.dumps(redact_secrets(message.tool_summaries)),
+                    message.created_at.isoformat(),
+                ),
+            )
+            await conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE id = ?",
+                (utc_now().isoformat(), message.session_id),
+            )
+            await conn.commit()
         return message
 
     async def list_messages(self, session_id: str, limit: int = 100) -> list[MessageRecord]:
@@ -285,29 +292,30 @@ class KodaRepository:
 
     async def create_run(self, run: RunRecord) -> RunRecord:
         conn = self._require_conn()
-        await conn.execute(
-            """
-            INSERT INTO runs (
-                id, session_id, command_type, status, input_payload_json,
-                output_text, error, checkpoints_json, idempotency_key,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                run.id,
-                run.session_id,
-                run.command_type.value,
-                run.status.value,
-                json.dumps(redact_secrets(run.input_payload)),
-                run.output_text,
-                run.error,
-                json.dumps(redact_secrets(run.checkpoints)),
-                run.idempotency_key,
-                run.created_at.isoformat(),
-                run.updated_at.isoformat(),
-            ),
-        )
-        await conn.commit()
+        async with self._write_lock:
+            await conn.execute(
+                """
+                INSERT INTO runs (
+                    id, session_id, command_type, status, input_payload_json,
+                    output_text, error, checkpoints_json, idempotency_key,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run.id,
+                    run.session_id,
+                    run.command_type.value,
+                    run.status.value,
+                    json.dumps(redact_secrets(run.input_payload)),
+                    run.output_text,
+                    run.error,
+                    json.dumps(redact_secrets(run.checkpoints)),
+                    run.idempotency_key,
+                    run.created_at.isoformat(),
+                    run.updated_at.isoformat(),
+                ),
+            )
+            await conn.commit()
         return run
 
     async def get_run(self, run_id: str) -> RunRecord | None:
@@ -339,31 +347,32 @@ class KodaRepository:
         checkpoint: dict[str, Any] | None = None,
     ) -> RunRecord | None:
         conn = self._require_conn()
-        existing = await self.get_run(run_id)
-        if existing is None:
-            return None
-        checkpoints = list(existing.checkpoints)
-        if checkpoint is not None:
-            checkpoints.append(redact_secrets(checkpoint))
-        next_output = output_text if output_text is not None else existing.output_text
-        next_error = error if error is not None else existing.error
-        now = utc_now()
-        await conn.execute(
-            """
-            UPDATE runs
-            SET status = ?, output_text = ?, error = ?, checkpoints_json = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                status.value,
-                next_output,
-                next_error,
-                json.dumps(checkpoints),
-                now.isoformat(),
-                run_id,
-            ),
-        )
-        await conn.commit()
+        async with self._write_lock:
+            existing = await self.get_run(run_id)
+            if existing is None:
+                return None
+            checkpoints = list(existing.checkpoints)
+            if checkpoint is not None:
+                checkpoints.append(redact_secrets(checkpoint))
+            next_output = output_text if output_text is not None else existing.output_text
+            next_error = error if error is not None else existing.error
+            now = utc_now()
+            await conn.execute(
+                """
+                UPDATE runs
+                SET status = ?, output_text = ?, error = ?, checkpoints_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    status.value,
+                    next_output,
+                    next_error,
+                    json.dumps(checkpoints),
+                    now.isoformat(),
+                    run_id,
+                ),
+            )
+            await conn.commit()
         return await self.get_run(run_id)
 
     def _row_to_run(self, row: aiosqlite.Row) -> RunRecord:
@@ -385,40 +394,41 @@ class KodaRepository:
 
     async def create_proposal(self, proposal: ProposalRecord) -> ProposalRecord:
         conn = self._require_conn()
-        await conn.execute(
-            """
-            INSERT INTO proposals (
-                id, idempotency_key, status, source, session_id, finding_id,
-                target_agent, action_type, risk_level, title, rationale,
-                payload_json, created_at, expires_at, decided_by, decided_via,
-                decided_at, decision_comment, execution_result_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                proposal.id,
-                proposal.idempotency_key,
-                proposal.status.value,
-                proposal.source,
-                proposal.session_id,
-                proposal.finding_id,
-                proposal.target_agent,
-                proposal.action_type,
-                proposal.risk_level.value,
-                proposal.title,
-                proposal.rationale,
-                json.dumps(redact_secrets(proposal.payload)),
-                proposal.created_at.isoformat(),
-                proposal.expires_at.isoformat(),
-                proposal.decided_by,
-                proposal.decided_via,
-                proposal.decided_at.isoformat() if proposal.decided_at else None,
-                proposal.decision_comment,
-                json.dumps(proposal.execution_result)
-                if proposal.execution_result is not None
-                else None,
-            ),
-        )
-        await conn.commit()
+        async with self._write_lock:
+            await conn.execute(
+                """
+                INSERT INTO proposals (
+                    id, idempotency_key, status, source, session_id, finding_id,
+                    target_agent, action_type, risk_level, title, rationale,
+                    payload_json, created_at, expires_at, decided_by, decided_via,
+                    decided_at, decision_comment, execution_result_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    proposal.id,
+                    proposal.idempotency_key,
+                    proposal.status.value,
+                    proposal.source,
+                    proposal.session_id,
+                    proposal.finding_id,
+                    proposal.target_agent,
+                    proposal.action_type,
+                    proposal.risk_level.value,
+                    proposal.title,
+                    proposal.rationale,
+                    json.dumps(redact_secrets(proposal.payload)),
+                    proposal.created_at.isoformat(),
+                    proposal.expires_at.isoformat(),
+                    proposal.decided_by,
+                    proposal.decided_via,
+                    proposal.decided_at.isoformat() if proposal.decided_at else None,
+                    proposal.decision_comment,
+                    json.dumps(proposal.execution_result)
+                    if proposal.execution_result is not None
+                    else None,
+                ),
+            )
+            await conn.commit()
         return proposal
 
     async def get_proposal(self, proposal_id: str) -> ProposalRecord | None:
@@ -448,9 +458,7 @@ class KodaRepository:
                 rows = await cur.fetchall()
         return [self._row_to_proposal(row) for row in rows]
 
-    async def expire_stale_proposals(self, now: datetime | None = None) -> int:
-        conn = self._require_conn()
-        ts = (now or utc_now()).isoformat()
+    async def _expire_stale_unlocked(self, conn: aiosqlite.Connection, ts: str) -> int:
         cur = await conn.execute(
             """
             UPDATE proposals
@@ -459,8 +467,22 @@ class KodaRepository:
             """,
             (ProposalStatus.EXPIRED.value, ProposalStatus.PENDING.value, ts),
         )
-        await conn.commit()
         return cur.rowcount
+
+    async def expire_stale_proposals(self, now: datetime | None = None) -> int:
+        conn = self._require_conn()
+        ts = (now or utc_now()).isoformat()
+        # Cheap read-only pre-check avoids taking a SQLite write lock on GET requests.
+        async with conn.execute(
+            "SELECT 1 FROM proposals WHERE status = ? AND expires_at <= ? LIMIT 1",
+            (ProposalStatus.PENDING.value, ts),
+        ) as check_cur:
+            if await check_cur.fetchone() is None:
+                return 0
+        async with self._write_lock:
+            count = await self._expire_stale_unlocked(conn, ts)
+            await conn.commit()
+            return count
 
     async def approve_proposal(
         self,
@@ -477,26 +499,30 @@ class KodaRepository:
         """
         conn = self._require_conn()
         ts = now or utc_now()
-        await self.expire_stale_proposals(now=ts)
-        cur = await conn.execute(
-            """
-            UPDATE proposals
-            SET status = ?, decided_by = ?, decided_via = ?, decided_at = ?, decision_comment = ?
-            WHERE id = ? AND status = ? AND expires_at > ?
-            """,
-            (
-                ProposalStatus.APPROVED.value,
-                actor.owner_id,
-                actor.channel,
-                ts.isoformat(),
-                comment,
-                proposal_id,
-                ProposalStatus.PENDING.value,
-                ts.isoformat(),
-            ),
-        )
-        await conn.commit()
-        if cur.rowcount != 1:
+        ts_iso = ts.isoformat()
+        async with self._write_lock:
+            await self._expire_stale_unlocked(conn, ts_iso)
+            cur = await conn.execute(
+                """
+                UPDATE proposals
+                SET status = ?, decided_by = ?, decided_via = ?,
+                    decided_at = ?, decision_comment = ?
+                WHERE id = ? AND status = ? AND expires_at > ?
+                """,
+                (
+                    ProposalStatus.APPROVED.value,
+                    actor.owner_id,
+                    actor.channel,
+                    ts_iso,
+                    comment,
+                    proposal_id,
+                    ProposalStatus.PENDING.value,
+                    ts_iso,
+                ),
+            )
+            await conn.commit()
+            updated = cur.rowcount == 1
+        if not updated:
             return None
         return await self.get_proposal(proposal_id)
 
@@ -511,25 +537,29 @@ class KodaRepository:
         """Atomically transition PENDING -> REJECTED."""
         conn = self._require_conn()
         ts = now or utc_now()
-        await self.expire_stale_proposals(now=ts)
-        cur = await conn.execute(
-            """
-            UPDATE proposals
-            SET status = ?, decided_by = ?, decided_via = ?, decided_at = ?, decision_comment = ?
-            WHERE id = ? AND status = ?
-            """,
-            (
-                ProposalStatus.REJECTED.value,
-                actor.owner_id,
-                actor.channel,
-                ts.isoformat(),
-                reason,
-                proposal_id,
-                ProposalStatus.PENDING.value,
-            ),
-        )
-        await conn.commit()
-        if cur.rowcount != 1:
+        ts_iso = ts.isoformat()
+        async with self._write_lock:
+            await self._expire_stale_unlocked(conn, ts_iso)
+            cur = await conn.execute(
+                """
+                UPDATE proposals
+                SET status = ?, decided_by = ?, decided_via = ?,
+                    decided_at = ?, decision_comment = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    ProposalStatus.REJECTED.value,
+                    actor.owner_id,
+                    actor.channel,
+                    ts_iso,
+                    reason,
+                    proposal_id,
+                    ProposalStatus.PENDING.value,
+                ),
+            )
+            await conn.commit()
+            updated = cur.rowcount == 1
+        if not updated:
             return None
         return await self.get_proposal(proposal_id)
 
@@ -547,21 +577,23 @@ class KodaRepository:
         """
         conn = self._require_conn()
         target_status = ProposalStatus.EXECUTED if succeeded else ProposalStatus.FAILED
-        cur = await conn.execute(
-            """
-            UPDATE proposals
-            SET status = ?, execution_result_json = ?
-            WHERE id = ? AND status = ?
-            """,
-            (
-                target_status.value,
-                json.dumps(redact_secrets(result)),
-                proposal_id,
-                ProposalStatus.APPROVED.value,
-            ),
-        )
-        await conn.commit()
-        if cur.rowcount != 1:
+        async with self._write_lock:
+            cur = await conn.execute(
+                """
+                UPDATE proposals
+                SET status = ?, execution_result_json = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    target_status.value,
+                    json.dumps(redact_secrets(result)),
+                    proposal_id,
+                    ProposalStatus.APPROVED.value,
+                ),
+            )
+            await conn.commit()
+            updated = cur.rowcount == 1
+        if not updated:
             return None
         return await self.get_proposal(proposal_id)
 
@@ -605,42 +637,44 @@ class KodaRepository:
 
     async def set_stream_cursor(self, source: str, cursor: str) -> None:
         conn = self._require_conn()
-        await conn.execute(
-            """
-            INSERT INTO stream_cursors (source, cursor, updated_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT(source) DO UPDATE SET cursor = excluded.cursor,
-                updated_at = excluded.updated_at
-            """,
-            (source, cursor, utc_now().isoformat()),
-        )
-        await conn.commit()
+        async with self._write_lock:
+            await conn.execute(
+                """
+                INSERT INTO stream_cursors (source, cursor, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(source) DO UPDATE SET cursor = excluded.cursor,
+                    updated_at = excluded.updated_at
+                """,
+                (source, cursor, utc_now().isoformat()),
+            )
+            await conn.commit()
 
     # --- Findings & Agent Snapshots ---
 
     async def create_finding(self, finding: FindingRecord) -> FindingRecord:
         conn = self._require_conn()
-        await conn.execute(
-            """
-            INSERT INTO findings (
-                id, rule_id, source_agent, dedupe_key, severity,
-                title, details_json, summary, acknowledged, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                finding.id,
-                finding.rule_id,
-                finding.source_agent,
-                finding.dedupe_key,
-                finding.severity.value,
-                finding.title,
-                json.dumps(redact_secrets(finding.details)),
-                finding.summary,
-                int(finding.acknowledged),
-                finding.created_at.isoformat(),
-            ),
-        )
-        await conn.commit()
+        async with self._write_lock:
+            await conn.execute(
+                """
+                INSERT INTO findings (
+                    id, rule_id, source_agent, dedupe_key, severity,
+                    title, details_json, summary, acknowledged, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    finding.id,
+                    finding.rule_id,
+                    finding.source_agent,
+                    finding.dedupe_key,
+                    finding.severity.value,
+                    finding.title,
+                    json.dumps(redact_secrets(finding.details)),
+                    finding.summary,
+                    int(finding.acknowledged),
+                    finding.created_at.isoformat(),
+                ),
+            )
+            await conn.commit()
         return finding
 
     async def get_finding(self, finding_id: str) -> FindingRecord | None:
@@ -676,23 +710,27 @@ class KodaRepository:
         summary: str,
     ) -> FindingRecord | None:
         conn = self._require_conn()
-        cur = await conn.execute(
-            "UPDATE findings SET summary = ? WHERE id = ?",
-            (summary, finding_id),
-        )
-        await conn.commit()
-        if cur.rowcount != 1:
+        async with self._write_lock:
+            cur = await conn.execute(
+                "UPDATE findings SET summary = ? WHERE id = ?",
+                (summary, finding_id),
+            )
+            await conn.commit()
+            updated = cur.rowcount == 1
+        if not updated:
             return None
         return await self.get_finding(finding_id)
 
     async def acknowledge_finding(self, finding_id: str) -> FindingRecord | None:
         conn = self._require_conn()
-        cur = await conn.execute(
-            "UPDATE findings SET acknowledged = 1 WHERE id = ?",
-            (finding_id,),
-        )
-        await conn.commit()
-        if cur.rowcount != 1:
+        async with self._write_lock:
+            cur = await conn.execute(
+                "UPDATE findings SET acknowledged = 1 WHERE id = ?",
+                (finding_id,),
+            )
+            await conn.commit()
+            updated = cur.rowcount == 1
+        if not updated:
             return None
         return await self.get_finding(finding_id)
 
@@ -733,20 +771,21 @@ class KodaRepository:
 
     async def upsert_agent_snapshot(self, snapshot: AgentSnapshot) -> None:
         conn = self._require_conn()
-        await conn.execute(
-            """
-            INSERT INTO agent_snapshots (agent_id, snapshot_json, updated_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT(agent_id) DO UPDATE SET snapshot_json = excluded.snapshot_json,
-                updated_at = excluded.updated_at
-            """,
-            (
-                snapshot.agent_id,
-                snapshot.model_dump_json(),
-                snapshot.updated_at.isoformat(),
-            ),
-        )
-        await conn.commit()
+        async with self._write_lock:
+            await conn.execute(
+                """
+                INSERT INTO agent_snapshots (agent_id, snapshot_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(agent_id) DO UPDATE SET snapshot_json = excluded.snapshot_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    snapshot.agent_id,
+                    snapshot.model_dump_json(),
+                    snapshot.updated_at.isoformat(),
+                ),
+            )
+            await conn.commit()
 
     async def list_agent_snapshots(self) -> dict[str, AgentSnapshot]:
         conn = self._require_conn()
@@ -762,22 +801,24 @@ class KodaRepository:
     async def append_audit(self, entry: AuditEntry) -> AuditEntry:
         conn = self._require_conn()
         safe_metadata = redact_secrets(entry.metadata)
-        await conn.execute(
-            """
-            INSERT INTO audit_log (id, actor, channel, action, target, metadata_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                entry.id,
-                entry.actor,
-                entry.channel,
-                entry.action,
-                entry.target,
-                json.dumps(safe_metadata),
-                entry.created_at.isoformat(),
-            ),
-        )
-        await conn.commit()
+        async with self._write_lock:
+            await conn.execute(
+                """
+                INSERT INTO audit_log (
+                    id, actor, channel, action, target, metadata_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry.id,
+                    entry.actor,
+                    entry.channel,
+                    entry.action,
+                    entry.target,
+                    json.dumps(safe_metadata),
+                    entry.created_at.isoformat(),
+                ),
+            )
+            await conn.commit()
         return entry.model_copy(update={"metadata": safe_metadata})
 
     async def list_audit_entries(self, limit: int = 100) -> list[AuditEntry]:

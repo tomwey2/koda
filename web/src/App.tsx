@@ -34,6 +34,12 @@ interface ProposalRecord {
   title: string;
   rationale: string;
   payload: Record<string, unknown>;
+  decided_by?: string | null;
+  execution_result?: {
+    succeeded?: boolean;
+    summary?: string;
+    error?: string | null;
+  } | null;
 }
 
 interface FindingRecord {
@@ -71,6 +77,7 @@ export function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [findings, setFindings] = useState<FindingRecord[]>([]);
   const [proposals, setProposals] = useState<ProposalRecord[]>([]);
+  const [recentProposals, setRecentProposals] = useState<ProposalRecord[]>([]);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatItem[]>([]);
   const [prompt, setPrompt] = useState<string>("");
@@ -89,19 +96,21 @@ export function App() {
   const refreshState = useCallback(async () => {
     try {
       setErrorBanner(null);
-      const [ovRes, findRes, propRes] = await Promise.all([
+      const [ovRes, findRes, allPropRes] = await Promise.all([
         fetch("/api/v1/overview", { headers: authHeaders() }),
         fetch("/api/v1/findings?acknowledged=false", { headers: authHeaders() }),
-        fetch("/api/v1/proposals?status=PENDING", { headers: authHeaders() }),
+        fetch("/api/v1/proposals", { headers: authHeaders() }),
       ]);
-      if (!ovRes.ok || !findRes.ok || !propRes.ok) {
+      if (!ovRes.ok || !findRes.ok || !allPropRes.ok) {
         throw new Error(
-          `Auth or API error (${ovRes.status}/${findRes.status}/${propRes.status})`
+          `Auth or API error (${ovRes.status}/${findRes.status}/${allPropRes.status})`
         );
       }
       setOverview((await ovRes.json()) as OverviewResponse);
       setFindings((await findRes.json()) as FindingRecord[]);
-      setProposals((await propRes.json()) as ProposalRecord[]);
+      const allProps = (await allPropRes.json()) as ProposalRecord[];
+      setProposals(allProps.filter((p) => p.status === "PENDING"));
+      setRecentProposals(allProps.filter((p) => p.status !== "PENDING").slice(0, 5));
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err));
     }
@@ -455,7 +464,11 @@ export function App() {
                     <span className="pill">{finding.source_agent}</span>
                     <span className="pill">{finding.rule_id}</span>
                   </div>
-                  {finding.summary && <p className="muted">{finding.summary}</p>}
+                  {finding.summary && (
+                    <div className="md-content finding-summary">
+                      <Markdown remarkPlugins={[remarkGfm]}>{finding.summary}</Markdown>
+                    </div>
+                  )}
                   <div className="actions">
                     <button
                       type="button"
@@ -509,6 +522,37 @@ export function App() {
                 </div>
               ))}
             </div>
+          )}
+
+          {recentProposals.length > 0 && (
+            <>
+              <h2>Recent Proposal Outcomes</h2>
+              <div className="proposals">
+                {recentProposals.map((prop) => (
+                  <div key={prop.id} className="card">
+                    <div className="card-head">
+                      <strong>{prop.title}</strong>
+                      <span
+                        className={`pill ${
+                          prop.status === "EXECUTED"
+                            ? "pill-ok"
+                            : prop.status === "FAILED"
+                              ? "pill-sev-critical"
+                              : ""
+                        }`}
+                      >
+                        {prop.status}
+                      </span>
+                    </div>
+                    {prop.execution_result?.error ? (
+                      <p className="error-text">{prop.execution_result.error}</p>
+                    ) : prop.execution_result?.summary ? (
+                      <p className="muted">{prop.execution_result.summary}</p>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            </>
           )}
         </section>
 

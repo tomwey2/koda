@@ -106,6 +106,9 @@ class SafeToolRegistry:
     def list_tools(self) -> list[ToolSpec]:
         return list(self._tools.values())
 
+    def list_proposal_specs(self) -> list[ProposalActionSpec]:
+        return list(self._proposal_specs.values())
+
     def get_tool(self, name: str) -> ToolSpec | None:
         return self._tools.get(name)
 
@@ -118,11 +121,20 @@ class SafeToolRegistry:
         """Validate that a drafted proposal matches a registered action spec."""
         spec = self._proposal_specs.get((target_agent, action_type))
         if spec is None:
-            raise ValueError(f"Unsupported proposal action ({target_agent!r}, {action_type!r})")
+            supported = [
+                f"(target_agent={s.target_agent!r}, action_type={s.action_type!r}, "
+                f"required_payload_fields={list(s.required_fields)})"
+                for s in self._proposal_specs.values()
+            ]
+            raise ValueError(
+                f"Unsupported proposal action ({target_agent!r}, {action_type!r}). "
+                f"Supported actions: {', '.join(supported)}"
+            )
         missing = [field for field in spec.required_fields if field not in payload]
         if missing:
             raise ValueError(
-                f"Proposal payload for {action_type!r} missing required fields: {missing}"
+                f"Proposal payload for {action_type!r} missing required fields: {missing}. "
+                f"Required fields: {list(spec.required_fields)}"
             )
         return spec
 

@@ -158,9 +158,22 @@ class KodaWorker:
         return self._proposal_executor
 
     def _register_builtin_proposal_tool(self) -> None:
+        specs = self._registry.list_proposal_specs()
+        valid_agents = sorted({s.target_agent for s in specs})
+        valid_actions = sorted({s.action_type for s in specs})
+        catalog_lines = [
+            f"- target_agent='{s.target_agent}', action_type='{s.action_type}', "
+            f"required payload fields={list(s.required_fields)}: {s.description}"
+            for s in specs
+        ]
+        description = (
+            "Draft a HITL Action Proposal awaiting explicit owner approval. "
+            "Use ONLY one of the supported actions below:\n" + "\n".join(catalog_lines)
+        )
+
         async def _create_proposal(args: dict[str, Any]) -> dict[str, Any]:
-            target_agent = str(args["target_agent"])
-            action_type = str(args["action_type"])
+            target_agent = str(args["target_agent"]).strip().lower()
+            action_type = str(args["action_type"]).strip().replace("__", ".")
             payload = dict(args.get("payload", {}))
             spec = self._registry.validate_proposal_spec(target_agent, action_type, payload)
             proposal = ProposalRecord(
@@ -185,19 +198,32 @@ class KodaWorker:
             )
             return {"proposal_id": proposal.id, "status": proposal.status.value}
 
+        target_agent_prop: dict[str, Any] = {"type": "string"}
+        if valid_agents:
+            target_agent_prop["enum"] = valid_agents
+        action_type_prop: dict[str, Any] = {"type": "string"}
+        if valid_actions:
+            action_type_prop["enum"] = valid_actions
+
         self._registry.register_tool(
             ToolSpec(
                 name=SafeToolRegistry.CREATE_PROPOSAL_TOOL_NAME,
-                description="Draft a HITL Action Proposal awaiting explicit owner approval.",
+                description=description,
                 scope=ToolScope.PROPOSE_ONLY,
                 parameters_schema={
                     "type": "object",
                     "properties": {
-                        "target_agent": {"type": "string"},
-                        "action_type": {"type": "string"},
+                        "target_agent": target_agent_prop,
+                        "action_type": action_type_prop,
                         "title": {"type": "string"},
                         "rationale": {"type": "string"},
-                        "payload": {"type": "object"},
+                        "payload": {
+                            "type": "object",
+                            "description": (
+                                "Action-specific payload. For flowkoda.record_approval use "
+                                "{workflow, key, action ('APPROVED' or 'REJECTED'), comment}."
+                            ),
+                        },
                     },
                     "required": ["target_agent", "action_type", "title", "rationale", "payload"],
                 },
@@ -337,8 +363,13 @@ class KodaWorker:
                 role="system",
                 content=(
                     "You are Koda, a personal Control Plane assistant supervising CleanKoda "
-                    "and FlowKoda. Use read-only tools to inspect state. Never claim to execute "
-                    "mutations directly; draft an Action Proposal for owner approval instead."
+                    "(coding agent) and FlowKoda (business workflow engine). "
+                    "Before drafting an Action Proposal for any workflow or task key (e.g. RMA-*), "
+                    "ALWAYS inspect live state first with read-only tools "
+                    "(flowkoda.list_pending_approvals, flowkoda.list_workflows, "
+                    "cleankoda.list_tasks) to verify exact workflow names, keys, and stages. "
+                    "Never claim to execute mutations directly; call create_action_proposal using "
+                    "strictly one of its supported (target_agent, action_type) schemas."
                 ),
             )
         ]

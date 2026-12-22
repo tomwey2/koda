@@ -157,6 +157,19 @@ input[type="password"] {
   border: 1px solid #30363d;
 }
 
+.finding-summary {
+  margin-top: 0.5rem;
+  color: #c9d1d9;
+  font-size: 0.86rem;
+}
+
+.error-text {
+  color: #ff7b72;
+  font-size: 0.84rem;
+  margin: 0.45rem 0 0;
+  word-break: break-word;
+}
+
 .code-block {
   background: #161b22;
   border-radius: 6px;

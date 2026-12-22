@@ -297,6 +297,20 @@ class FlowKodaConnector:
                 summary=f"Unsupported FlowKoda action: {proposal.action_type}",
                 error="unsupported_action",
             )
+        except httpx.HTTPStatusError as exc:
+            detail = exc.response.text
+            try:
+                body_json = exc.response.json()
+                if isinstance(body_json, dict) and body_json.get("detail"):
+                    detail = str(body_json["detail"])
+            except ValueError:
+                pass
+            msg = f"HTTP {exc.response.status_code}: {detail}"
+            return ExecutionResult(
+                succeeded=False,
+                summary=f"FlowKoda execution failed: {msg}",
+                error=msg,
+            )
         except Exception as exc:
             return ExecutionResult(
                 succeeded=False,

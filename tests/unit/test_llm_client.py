@@ -263,3 +263,42 @@ async def test_worker_multiturn_tool_call_roundtrip_sends_assistant_and_tool_cal
             assert "RMA-1" in tool_msg["content"]
     finally:
         await repo.close()
+
+
+async def test_create_action_proposal_schema_exposes_supported_actions_and_normalizes() -> None:
+    repo = KodaRepository(":memory:")
+    await repo.initialize()
+    broker = InMemoryStreamBroker()
+    worker = KodaWorker(
+        settings=KodaSettings(db_path=":memory:"),
+        repo=repo,
+        broker=broker,
+        llm_client=DeterministicMockLLMClient(),
+        connectors=[FlowKodaConnector("http://flowkoda.test")],
+    )
+    try:
+        tool = worker.tool_registry.get_tool("create_action_proposal")
+        assert tool is not None
+        props = tool.parameters_schema["properties"]
+        assert props["target_agent"]["enum"] == ["flowkoda"]
+        assert "flowkoda.record_approval" in props["action_type"]["enum"]
+        assert "flowkoda.record_approval" in tool.description
+
+        # Even if an LLM uses double-underscore syntax, it normalizes cleanly
+        res = await worker.tool_registry.invoke(
+            "create_action_proposal",
+            {
+                "target_agent": "flowkoda",
+                "action_type": "flowkoda__record_approval",
+                "title": "Approve RMA-KODA-WATCHDOG-1",
+                "rationale": "Owner requested approval",
+                "payload": {
+                    "workflow": "RmaClaimWorkflow",
+                    "key": "RMA-KODA-WATCHDOG-1",
+                    "action": "APPROVED",
+                },
+            },
+        )
+        assert res["status"] == "PENDING"
+    finally:
+        await repo.close()

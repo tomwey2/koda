@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
+from koda.domain.models import AuditEntry
+from koda.storage.repository import KodaRepository
 from koda.streams.batcher import TokenBatcher
 from koda.streams.broker import InMemoryStreamBroker, RedisStreamBroker
 from koda.streams.keys import validate_stream_id
@@ -60,3 +64,24 @@ def test_redis_broker_disables_socket_read_timeout_for_blocking_xread() -> None:
     kwargs = broker._client.connection_pool.connection_kwargs
     assert kwargs["socket_timeout"] is None
     assert kwargs["socket_connect_timeout"] == 5.0
+
+
+async def test_sqlite_repository_handles_concurrent_multi_connection_access(
+    tmp_path: Path,
+) -> None:
+    db_file = str(tmp_path / "concurrent.db")
+    repo_api = KodaRepository(db_file)
+    repo_observer = KodaRepository(db_file)
+    await repo_api.initialize()
+    await repo_observer.initialize()
+    try:
+        for i in range(15):
+            await repo_observer.append_audit(
+                AuditEntry(actor="observer", channel="observer", action=f"tick.{i}")
+            )
+            assert await repo_api.expire_stale_proposals() == 0
+        entries = await repo_api.list_audit_entries(limit=50)
+        assert len(entries) == 15
+    finally:
+        await repo_observer.close()
+        await repo_api.close()
