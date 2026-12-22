@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import signal
 import sys
 
 import uvicorn
@@ -21,10 +23,21 @@ from koda.streams.broker import RedisStreamBroker
 from koda.worker.runner import KodaWorker
 
 
+def _install_shutdown_signals(stop_event: asyncio.Event) -> None:
+    """Register graceful SIGINT/SIGTERM handlers that trigger `stop_event`."""
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, stop_event.set)
+
+
 async def _run_worker(settings: KodaSettings, consumer_name: str) -> None:
+    stop_event = asyncio.Event()
+    _install_shutdown_signals(stop_event)
     repo = KodaRepository(settings.db_path)
     broker = RedisStreamBroker(settings.redis_url)
     await repo.initialize()
+    print(f"Starting koda worker ({consumer_name}) ...", flush=True)
     try:
         connectors: list[AgentConnector] = [
             CleanKodaConnector(
@@ -44,16 +57,20 @@ async def _run_worker(settings: KodaSettings, consumer_name: str) -> None:
             connectors=connectors,
             consumer_name=consumer_name,
         )
-        await worker.run_forever()
+        await worker.run_forever(stop_event=stop_event)
     finally:
         await broker.close()
         await repo.close()
+        print(f"Stopped koda worker ({consumer_name}).", flush=True)
 
 
 async def _run_observer(settings: KodaSettings) -> None:
+    stop_event = asyncio.Event()
+    _install_shutdown_signals(stop_event)
     repo = KodaRepository(settings.db_path)
     broker = RedisStreamBroker(settings.redis_url)
     await repo.initialize()
+    print("Starting koda observer ...", flush=True)
     try:
         observer = KodaObserver(
             repo=repo,
@@ -67,22 +84,25 @@ async def _run_observer(settings: KodaSettings) -> None:
                 api_token=settings.flowkoda_api_token.get_secret_value(),
             ),
         )
-        await observer.run_forever()
+        await observer.run_forever(stop_event=stop_event)
     finally:
         await broker.close()
         await repo.close()
+        print("Stopped koda observer.", flush=True)
 
 
 async def _run_slack(settings: KodaSettings) -> None:
     repo = KodaRepository(settings.db_path)
     broker = RedisStreamBroker(settings.redis_url)
     await repo.initialize()
+    print("Starting koda slack (Socket Mode) ...", flush=True)
     try:
         adapter = SlackChannelAdapter(settings=settings, repo=repo, broker=broker)
         await adapter.run_socket_mode()
     finally:
         await broker.close()
         await repo.close()
+        print("Stopped koda slack.", flush=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -105,19 +125,22 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     settings = KodaSettings()
 
-    if args.command == "api":
-        host = args.host or settings.host
-        port = args.port or settings.port
-        uvicorn.run(create_app(settings=settings), host=host, port=port)
-        return 0
-    if args.command == "worker":
-        asyncio.run(_run_worker(settings, consumer_name=args.consumer))
-        return 0
-    if args.command == "observer":
-        asyncio.run(_run_observer(settings))
-        return 0
-    if args.command == "slack":
-        asyncio.run(_run_slack(settings))
+    try:
+        if args.command == "api":
+            host = args.host or settings.host
+            port = args.port or settings.port
+            uvicorn.run(create_app(settings=settings), host=host, port=port)
+            return 0
+        if args.command == "worker":
+            asyncio.run(_run_worker(settings, consumer_name=args.consumer))
+            return 0
+        if args.command == "observer":
+            asyncio.run(_run_observer(settings))
+            return 0
+        if args.command == "slack":
+            asyncio.run(_run_slack(settings))
+            return 0
+    except KeyboardInterrupt:
         return 0
     return 1
 
