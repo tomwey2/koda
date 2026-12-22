@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -643,28 +643,93 @@ class KodaRepository:
         await conn.commit()
         return finding
 
-    async def list_findings(self, limit: int = 50) -> list[FindingRecord]:
+    async def get_finding(self, finding_id: str) -> FindingRecord | None:
         conn = self._require_conn()
+        async with conn.execute("SELECT * FROM findings WHERE id = ?", (finding_id,)) as cur:
+            row = await cur.fetchone()
+        return self._row_to_finding(row) if row is not None else None
+
+    async def has_recent_finding(
+        self,
+        dedupe_key: str,
+        *,
+        cooldown_seconds: int,
+        now: datetime | None = None,
+    ) -> bool:
+        """Return True if an identical dedupe_key was already persisted inside cooldown."""
+        conn = self._require_conn()
+        cutoff = ((now or utc_now()) - timedelta(seconds=max(0, cooldown_seconds))).isoformat()
         async with conn.execute(
-            "SELECT * FROM findings ORDER BY created_at DESC LIMIT ?",
-            (limit,),
+            """
+            SELECT 1 FROM findings
+            WHERE dedupe_key = ? AND created_at >= ?
+            LIMIT 1
+            """,
+            (dedupe_key, cutoff),
         ) as cur:
-            rows = await cur.fetchall()
-        return [
-            FindingRecord(
-                id=row["id"],
-                rule_id=row["rule_id"],
-                source_agent=row["source_agent"],
-                dedupe_key=row["dedupe_key"],
-                severity=FindingSeverity(row["severity"]),
-                title=row["title"],
-                details=json.loads(row["details_json"]),
-                summary=row["summary"],
-                acknowledged=bool(row["acknowledged"]),
-                created_at=datetime.fromisoformat(row["created_at"]),
-            )
-            for row in rows
-        ]
+            row = await cur.fetchone()
+        return row is not None
+
+    async def update_finding_summary(
+        self,
+        finding_id: str,
+        summary: str,
+    ) -> FindingRecord | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            "UPDATE findings SET summary = ? WHERE id = ?",
+            (summary, finding_id),
+        )
+        await conn.commit()
+        if cur.rowcount != 1:
+            return None
+        return await self.get_finding(finding_id)
+
+    async def acknowledge_finding(self, finding_id: str) -> FindingRecord | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            "UPDATE findings SET acknowledged = 1 WHERE id = ?",
+            (finding_id,),
+        )
+        await conn.commit()
+        if cur.rowcount != 1:
+            return None
+        return await self.get_finding(finding_id)
+
+    async def list_findings(
+        self,
+        *,
+        limit: int = 50,
+        acknowledged: bool | None = None,
+    ) -> list[FindingRecord]:
+        conn = self._require_conn()
+        if acknowledged is None:
+            async with conn.execute(
+                "SELECT * FROM findings ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ) as cur:
+                rows = await cur.fetchall()
+        else:
+            async with conn.execute(
+                "SELECT * FROM findings WHERE acknowledged = ? ORDER BY created_at DESC LIMIT ?",
+                (int(acknowledged), limit),
+            ) as cur:
+                rows = await cur.fetchall()
+        return [self._row_to_finding(row) for row in rows]
+
+    def _row_to_finding(self, row: aiosqlite.Row) -> FindingRecord:
+        return FindingRecord(
+            id=row["id"],
+            rule_id=row["rule_id"],
+            source_agent=row["source_agent"],
+            dedupe_key=row["dedupe_key"],
+            severity=FindingSeverity(row["severity"]),
+            title=row["title"],
+            details=json.loads(row["details_json"]),
+            summary=row["summary"],
+            acknowledged=bool(row["acknowledged"]),
+            created_at=datetime.fromisoformat(row["created_at"]),
+        )
 
     async def upsert_agent_snapshot(self, snapshot: AgentSnapshot) -> None:
         conn = self._require_conn()

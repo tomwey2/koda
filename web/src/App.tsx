@@ -27,12 +27,24 @@ interface OverviewResponse {
 interface ProposalRecord {
   id: string;
   status: string;
+  source: string;
   target_agent: string;
   action_type: string;
   risk_level: string;
   title: string;
   rationale: string;
   payload: Record<string, unknown>;
+}
+
+interface FindingRecord {
+  id: string;
+  rule_id: string;
+  source_agent: string;
+  severity: string;
+  title: string;
+  summary?: string | null;
+  acknowledged: boolean;
+  created_at: string;
 }
 
 interface ToolBadge {
@@ -57,6 +69,7 @@ export function App() {
   );
   const [cockpitStatus, setCockpitStatus] = useState<string>("disconnected");
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [findings, setFindings] = useState<FindingRecord[]>([]);
   const [proposals, setProposals] = useState<ProposalRecord[]>([]);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatItem[]>([]);
@@ -76,14 +89,18 @@ export function App() {
   const refreshState = useCallback(async () => {
     try {
       setErrorBanner(null);
-      const [ovRes, propRes] = await Promise.all([
+      const [ovRes, findRes, propRes] = await Promise.all([
         fetch("/api/v1/overview", { headers: authHeaders() }),
+        fetch("/api/v1/findings?acknowledged=false", { headers: authHeaders() }),
         fetch("/api/v1/proposals?status=PENDING", { headers: authHeaders() }),
       ]);
-      if (!ovRes.ok || !propRes.ok) {
-        throw new Error(`Auth or API error (${ovRes.status}/${propRes.status})`);
+      if (!ovRes.ok || !findRes.ok || !propRes.ok) {
+        throw new Error(
+          `Auth or API error (${ovRes.status}/${findRes.status}/${propRes.status})`
+        );
       }
       setOverview((await ovRes.json()) as OverviewResponse);
+      setFindings((await findRes.json()) as FindingRecord[]);
       setProposals((await propRes.json()) as ProposalRecord[]);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err));
@@ -126,6 +143,119 @@ export function App() {
     return created.id;
   };
 
+  const streamRunToChat = async (
+    accepted: { run_id: string; stream_url: string },
+    assistantItemId: string
+  ) => {
+    setActiveRunId(accepted.run_id);
+    const controller = new AbortController();
+    runAbortRef.current = controller;
+
+    await consumeResumableSse({
+      url: accepted.stream_url,
+      token,
+      signal: controller.signal,
+      reconnect: true,
+      onFrame: (frame) => {
+        const parsed = JSON.parse(frame.data) as {
+          event?: string;
+          data?: {
+            delta?: string;
+            error?: string;
+            status?: string;
+            tool?: string;
+            summary?: { ok?: boolean };
+          };
+        };
+        if (frame.event === "tool.started" && parsed.data?.tool) {
+          const toolName = parsed.data.tool;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantItemId
+                ? {
+                    ...m,
+                    status: "RUNNING_TOOL",
+                    tools: [...(m.tools ?? []), { name: toolName, done: false }],
+                  }
+                : m
+            )
+          );
+        } else if (frame.event === "tool.completed" && parsed.data?.tool) {
+          const toolName = parsed.data.tool;
+          const ok = parsed.data.summary?.ok ?? true;
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== assistantItemId) {
+                return m;
+              }
+              const existing = m.tools ?? [];
+              const idx = existing.findIndex((t) => t.name === toolName && !t.done);
+              const nextTools =
+                idx === -1
+                  ? [...existing, { name: toolName, done: true, ok }]
+                  : existing.map((t, i) => (i === idx ? { ...t, done: true, ok } : t));
+              return { ...m, tools: nextTools };
+            })
+          );
+        } else if (frame.event === "proposal.created") {
+          void refreshState();
+        } else if (frame.event === "llm.delta" && parsed.data?.delta) {
+          const delta = parsed.data.delta;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantItemId
+                ? { ...m, content: m.content + delta, status: "STREAMING" }
+                : m
+            )
+          );
+        } else if (
+          frame.event === "run.completed" ||
+          frame.event === "run.failed" ||
+          frame.event === "run.cancelled"
+        ) {
+          controller.abort();
+          setActiveRunId(null);
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantItemId
+                ? {
+                    ...m,
+                    content:
+                      m.content ||
+                      (parsed.data?.error ? `Error: ${parsed.data.error}` : "(completed)"),
+                    status: frame.event,
+                  }
+                : m
+            )
+          );
+        }
+      },
+      onError: async (err) => {
+        setErrorBanner(`Stream interrupted (${err.message}), checking REST fallback...`);
+        const fallbackRes = await fetch(`/api/v1/runs/${accepted.run_id}`, {
+          headers: authHeaders(),
+        });
+        if (fallbackRes.ok) {
+          const runData = (await fallbackRes.json()) as {
+            status: string;
+            output_text?: string | null;
+          };
+          if (["COMPLETED", "FAILED", "CANCELLED"].includes(runData.status)) {
+            controller.abort();
+            setActiveRunId(null);
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantItemId
+                  ? { ...m, content: runData.output_text ?? m.content, status: runData.status }
+                  : m
+              )
+            );
+          }
+        }
+      },
+    });
+  };
+
   const handleSend = async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = prompt.trim();
@@ -154,118 +284,53 @@ export function App() {
         throw new Error(`Failed to enqueue run (${postRes.status})`);
       }
       const accepted = (await postRes.json()) as { run_id: string; stream_url: string };
-      setActiveRunId(accepted.run_id);
-
-      const controller = new AbortController();
-      runAbortRef.current = controller;
-
-      await consumeResumableSse({
-        url: accepted.stream_url,
-        token,
-        signal: controller.signal,
-        reconnect: true,
-        onFrame: (frame) => {
-          const parsed = JSON.parse(frame.data) as {
-            event?: string;
-            data?: {
-              delta?: string;
-              error?: string;
-              status?: string;
-              tool?: string;
-              summary?: { ok?: boolean };
-            };
-          };
-          if (frame.event === "tool.started" && parsed.data?.tool) {
-            const toolName = parsed.data.tool;
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantItemId
-                  ? {
-                      ...m,
-                      status: "RUNNING_TOOL",
-                      tools: [...(m.tools ?? []), { name: toolName, done: false }],
-                    }
-                  : m
-              )
-            );
-          } else if (frame.event === "tool.completed" && parsed.data?.tool) {
-            const toolName = parsed.data.tool;
-            const ok = parsed.data.summary?.ok ?? true;
-            setMessages((prev) =>
-              prev.map((m) => {
-                if (m.id !== assistantItemId) {
-                  return m;
-                }
-                const existing = m.tools ?? [];
-                const idx = existing.findIndex((t) => t.name === toolName && !t.done);
-                const nextTools =
-                  idx === -1
-                    ? [...existing, { name: toolName, done: true, ok }]
-                    : existing.map((t, i) => (i === idx ? { ...t, done: true, ok } : t));
-                return { ...m, tools: nextTools };
-              })
-            );
-          } else if (frame.event === "proposal.created") {
-            void refreshState();
-          } else if (frame.event === "llm.delta" && parsed.data?.delta) {
-            const delta = parsed.data.delta;
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantItemId
-                  ? { ...m, content: m.content + delta, status: "STREAMING" }
-                  : m
-              )
-            );
-          } else if (
-            frame.event === "run.completed" ||
-            frame.event === "run.failed" ||
-            frame.event === "run.cancelled"
-          ) {
-            controller.abort();
-            setActiveRunId(null);
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantItemId
-                  ? {
-                      ...m,
-                      content:
-                        m.content ||
-                        (parsed.data?.error ? `Error: ${parsed.data.error}` : "(completed)"),
-                      status: frame.event,
-                    }
-                  : m
-              )
-            );
-          }
-        },
-        onError: async (err) => {
-          setErrorBanner(`Stream interrupted (${err.message}), checking REST fallback...`);
-          const fallbackRes = await fetch(`/api/v1/runs/${accepted.run_id}`, {
-            headers: authHeaders(),
-          });
-          if (fallbackRes.ok) {
-            const runData = (await fallbackRes.json()) as {
-              status: string;
-              output_text?: string | null;
-            };
-            if (["COMPLETED", "FAILED", "CANCELLED"].includes(runData.status)) {
-              controller.abort();
-              setActiveRunId(null);
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === assistantItemId
-                    ? { ...m, content: runData.output_text ?? m.content, status: runData.status }
-                    : m
-                )
-              );
-            }
-          }
-        },
-      });
+      await streamRunToChat(accepted, assistantItemId);
     } catch (err) {
       setActiveRunId(null);
       setErrorBanner(err instanceof Error ? err.message : String(err));
     }
+  };
+
+  const handleBriefing = async () => {
+    if (activeRunId) {
+      return;
+    }
+    setErrorBanner(null);
+    try {
+      const sid = await ensureSession();
+      const userItemId = `u_${Date.now()}`;
+      const assistantItemId = `a_${Date.now()}`;
+      setMessages((prev) => [
+        ...prev,
+        { id: userItemId, role: "user", content: "Generate Control Plane Briefing" },
+        { id: assistantItemId, role: "assistant", content: "", status: "QUEUED" },
+      ]);
+      const postRes = await fetch("/api/v1/briefings", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ session_id: sid }),
+      });
+      if (!postRes.ok) {
+        throw new Error(`Failed to enqueue briefing (${postRes.status})`);
+      }
+      const accepted = (await postRes.json()) as { run_id: string; stream_url: string };
+      await streamRunToChat(accepted, assistantItemId);
+    } catch (err) {
+      setActiveRunId(null);
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleAcknowledgeFinding = async (findingId: string) => {
+    const res = await fetch(`/api/v1/findings/${findingId}/ack`, {
+      method: "POST",
+      headers: authHeaders(),
+    });
+    if (!res.ok) {
+      setErrorBanner(`Failed to acknowledge finding (${res.status})`);
+      return;
+    }
+    await refreshState();
   };
 
   const handleCancelRun = async () => {
@@ -375,6 +440,36 @@ export function App() {
             })}
           </div>
 
+          <h2>Watchdog Findings ({findings.length})</h2>
+          {findings.length === 0 ? (
+            <p className="muted">No active watchdog alerts.</p>
+          ) : (
+            <div className="proposals">
+              {findings.map((finding) => (
+                <div key={finding.id} className="card">
+                  <div className="card-head">
+                    <strong>{finding.title}</strong>
+                    <span className={`pill pill-sev-${finding.severity}`}>{finding.severity}</span>
+                  </div>
+                  <div className="metrics">
+                    <span className="pill">{finding.source_agent}</span>
+                    <span className="pill">{finding.rule_id}</span>
+                  </div>
+                  {finding.summary && <p className="muted">{finding.summary}</p>}
+                  <div className="actions">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => void handleAcknowledgeFinding(finding.id)}
+                    >
+                      Acknowledge
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
           <h2>Action Proposal Inbox ({proposals.length})</h2>
           {proposals.length === 0 ? (
             <p className="muted">No pending proposals. Koda operates in Observe → Propose mode.</p>
@@ -384,7 +479,10 @@ export function App() {
                 <div key={prop.id} className="card">
                   <div className="card-head">
                     <strong>{prop.title}</strong>
-                    <span className="pill">{prop.risk_level}</span>
+                    <div className="metrics">
+                      <span className="pill">{prop.source}</span>
+                      <span className="pill">{prop.risk_level}</span>
+                    </div>
                   </div>
                   <p className="muted">{prop.rationale}</p>
                   <pre className="code-block">
@@ -415,7 +513,17 @@ export function App() {
         </section>
 
         <section className="panel chat-panel">
-          <h2>Assistant Console</h2>
+          <div className="card-head" style={{ marginBottom: "0.75rem" }}>
+            <h2 style={{ margin: 0 }}>Assistant Console</h2>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={Boolean(activeRunId)}
+              onClick={() => void handleBriefing()}
+            >
+              Briefing
+            </button>
+          </div>
           <div className="chat-log">
             {messages.length === 0 && (
               <p className="muted">

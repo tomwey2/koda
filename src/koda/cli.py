@@ -17,6 +17,7 @@ from koda.connectors.base import AgentConnector
 from koda.connectors.cleankoda import CleanKodaConnector
 from koda.connectors.flowkoda import FlowKodaConnector
 from koda.llm.client import create_llm_client
+from koda.observer.rules import ObserverRuleConfig
 from koda.observer.runner import KodaObserver
 from koda.storage.repository import KodaRepository
 from koda.streams.broker import RedisStreamBroker
@@ -88,6 +89,14 @@ async def _run_observer(settings: KodaSettings) -> None:
                 settings.flowkoda_base_url,
                 api_token=settings.flowkoda_api_token.get_secret_value(),
             ),
+            poll_interval_seconds=settings.observer_poll_interval_seconds,
+            cooldown_seconds=settings.observer_cooldown_seconds,
+            rule_config=ObserverRuleConfig(
+                approval_sla_minutes=settings.observer_approval_sla_minutes,
+                task_stall_minutes=settings.observer_task_stall_minutes,
+            ),
+            enrich_with_llm=settings.observer_enrich_with_llm,
+            max_queue_depth=settings.max_queue_depth,
         )
         await observer.run_forever(stop_event=stop_event)
     finally:

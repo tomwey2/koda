@@ -21,6 +21,7 @@ from koda.domain.models import (
     CommandEnvelope,
     CommandType,
     EventType,
+    FindingRecord,
     MessageRecord,
     OverviewResponse,
     OwnerIdentity,
@@ -64,6 +65,11 @@ class AcceptedRunResponse(BaseModel):
 class ProposalDecisionRequest(BaseModel):
     comment: str | None = Field(default=None, max_length=1000)
     reason: str | None = Field(default=None, max_length=1000)
+
+
+class BriefingRequest(BaseModel):
+    session_id: str | None = None
+    focus: str | None = Field(default=None, max_length=500)
 
 
 def _format_sse(event_id: str, event_name: str, data_json: str) -> str:
@@ -136,7 +142,7 @@ def create_app(
     async def overview(_owner: OwnerDep) -> OverviewResponse:
         snapshots = await storage.list_agent_snapshots()
         pending = await storage.list_proposals(status=ProposalStatus.PENDING)
-        findings = await storage.list_findings(limit=50)
+        findings = await storage.list_findings(limit=50, acknowledged=False)
         return OverviewResponse(
             agents=snapshots,
             pending_proposals_count=len(pending),
@@ -553,6 +559,121 @@ def create_app(
             )
         )
         return rejected
+
+    @app.get("/api/v1/findings", response_model=list[FindingRecord])
+    async def list_findings(
+        _owner: OwnerDep,
+        acknowledged: Annotated[bool | None, Query()] = None,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    ) -> list[FindingRecord]:
+        return await storage.list_findings(limit=limit, acknowledged=acknowledged)
+
+    @app.post("/api/v1/findings/{finding_id}/ack", response_model=FindingRecord)
+    async def acknowledge_finding(
+        finding_id: str,
+        owner: OwnerDep,
+    ) -> FindingRecord:
+        updated = await storage.acknowledge_finding(finding_id)
+        if updated is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Finding not found")
+        env = StreamEventEnvelope(
+            event=EventType.OBSERVER_FINDING,
+            data=updated.model_dump(mode="json"),
+        )
+        await stream_broker.xadd(
+            COCKPIT_EVENTS_STREAM,
+            {"event": env.event.value, "payload": env.model_dump_json()},
+            maxlen=COCKPIT_EVENTS_MAXLEN,
+        )
+        await storage.append_audit(
+            AuditEntry(
+                actor=owner.owner_id,
+                channel=owner.channel,
+                action="finding.acknowledged",
+                target=updated.id,
+            )
+        )
+        return updated
+
+    @app.post(
+        "/api/v1/briefings",
+        response_model=AcceptedRunResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+    async def create_briefing(
+        body: BriefingRequest,
+        owner: OwnerDep,
+    ) -> AcceptedRunResponse:
+        queue_depth = await stream_broker.xlen(COMMANDS_STREAM)
+        if queue_depth >= cfg.max_queue_depth:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Command queue backpressure limit reached ({queue_depth})",
+            )
+
+        if body.session_id:
+            session = await storage.get_session(body.session_id)
+            if session is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Session not found",
+                )
+        else:
+            session = await storage.create_session(
+                SessionRecord(title="Control Plane Briefing", channel=owner.channel)
+            )
+
+        focus_suffix = f" Focus specifically on: {body.focus.strip()}." if body.focus else ""
+        prompt_text = (
+            "Generate a concise operational Control Plane briefing covering: "
+            "(1) FlowKoda active workflows, pending HITL approvals, and audit-chain integrity; "
+            "(2) CleanKoda health, active/recent coding tasks, Warm Pool, and policy denials; "
+            "(3) recommended actions for the owner (never execute mutations directly)."
+            f"{focus_suffix}"
+        )
+
+        run = RunRecord(
+            session_id=session.id,
+            command_type=CommandType.CHAT_TURN,
+            status=RunStatus.QUEUED,
+            input_payload={"content": prompt_text, "briefing": True},
+        )
+        await storage.create_run(run)
+        await storage.add_message(
+            MessageRecord(
+                session_id=session.id,
+                run_id=run.id,
+                role="user",
+                content=prompt_text,
+            )
+        )
+        cmd = CommandEnvelope(
+            run_id=run.id,
+            command_type=CommandType.CHAT_TURN,
+            session_id=session.id,
+            actor=owner,
+            payload={"session_id": session.id, "content": prompt_text},
+        )
+        await stream_broker.xadd(
+            COMMANDS_STREAM,
+            {"run_id": run.id, "payload": cmd.model_dump_json()},
+            maxlen=COMMANDS_MAXLEN,
+        )
+        await storage.append_audit(
+            AuditEntry(
+                actor=owner.owner_id,
+                channel=owner.channel,
+                action="briefing.enqueued",
+                target=run.id,
+                metadata={"session_id": session.id},
+            )
+        )
+        return AcceptedRunResponse(
+            run_id=run.id,
+            session_id=session.id,
+            status=run.status.value,
+            stream_url=f"/api/v1/runs/{run.id}/events",
+        )
 
     # Optional static Web-UI SPA mount when built (`web/dist`)
     dist_path = web_dist_dir or (Path(__file__).resolve().parents[3] / "web" / "dist")

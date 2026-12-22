@@ -104,6 +104,12 @@ All endpoints live under `/api/v1` and require owner authentication (`Authorizat
   - Body: `{ "reason": "optional rationale" }`
   - Atomically transitions `PENDING -> REJECTED` with zero downstream side effects and emits `proposal.updated` on `koda:events:cockpit`.
 
+### 2.5 Watchdog Findings & Briefings (Phase 2)
+
+- `GET /api/v1/findings?acknowledged=false` — list deterministic observer findings (filtered optionally by `acknowledged`)
+- `POST /api/v1/findings/{finding_id}/ack` — acknowledge/dismiss a finding and publish an updated `observer.finding` event on `koda:events:cockpit`
+- `POST /api/v1/briefings` — trigger an on-demand cross-agent operational briefing (`202 Accepted` with `run_id`, `session_id`, and `stream_url`, subject to `XLEN` backpressure)
+
 ---
 
 ## 3. Internal Connector Protocol (`AgentConnector`)

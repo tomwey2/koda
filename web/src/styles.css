@@ -135,9 +135,26 @@ input[type="password"] {
 }
 
 .pill-offline,
-.pill-degraded {
+.pill-degraded,
+.pill-sev-warning {
   border-color: #d29922;
   color: #e3b341;
+}
+
+.pill-sev-critical {
+  border-color: #f85149;
+  color: #ff7b72;
+}
+
+.pill-sev-info {
+  border-color: #388bfd;
+  color: #79c0ff;
+}
+
+.btn-secondary {
+  background: #21262d;
+  color: #e6edf3;
+  border: 1px solid #30363d;
 }
 
 .code-block {

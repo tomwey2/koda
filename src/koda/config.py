@@ -56,6 +56,13 @@ class KodaSettings(BaseSettings):
     flowkoda_base_url: str = "http://127.0.0.1:8788"
     flowkoda_api_token: SecretStr = SecretStr("")
 
+    # Deterministic Observer & Watchdog (Phase 2)
+    observer_poll_interval_seconds: float = 10.0
+    observer_cooldown_seconds: int = 1800
+    observer_approval_sla_minutes: int = 15
+    observer_task_stall_minutes: int = 15
+    observer_enrich_with_llm: bool = True
+
     # Slack Socket Mode
     slack_bot_token: SecretStr = SecretStr("")
     slack_app_token: SecretStr = SecretStr("")
