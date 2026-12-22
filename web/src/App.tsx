@@ -1,4 +1,6 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { consumeResumableSse } from "./sse";
 
 interface AgentHealth {
@@ -33,11 +35,18 @@ interface ProposalRecord {
   payload: Record<string, unknown>;
 }
 
+interface ToolBadge {
+  name: string;
+  done: boolean;
+  ok?: boolean;
+}
+
 interface ChatItem {
   id: string;
   role: "user" | "assistant";
   content: string;
   status?: string;
+  tools?: ToolBadge[];
 }
 
 const DEFAULT_TOKEN_KEY = "koda_owner_token";
@@ -158,9 +167,47 @@ export function App() {
         onFrame: (frame) => {
           const parsed = JSON.parse(frame.data) as {
             event?: string;
-            data?: { delta?: string; error?: string; status?: string };
+            data?: {
+              delta?: string;
+              error?: string;
+              status?: string;
+              tool?: string;
+              summary?: { ok?: boolean };
+            };
           };
-          if (frame.event === "llm.delta" && parsed.data?.delta) {
+          if (frame.event === "tool.started" && parsed.data?.tool) {
+            const toolName = parsed.data.tool;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantItemId
+                  ? {
+                      ...m,
+                      status: "RUNNING_TOOL",
+                      tools: [...(m.tools ?? []), { name: toolName, done: false }],
+                    }
+                  : m
+              )
+            );
+          } else if (frame.event === "tool.completed" && parsed.data?.tool) {
+            const toolName = parsed.data.tool;
+            const ok = parsed.data.summary?.ok ?? true;
+            setMessages((prev) =>
+              prev.map((m) => {
+                if (m.id !== assistantItemId) {
+                  return m;
+                }
+                const existing = m.tools ?? [];
+                const idx = existing.findIndex((t) => t.name === toolName && !t.done);
+                const nextTools =
+                  idx === -1
+                    ? [...existing, { name: toolName, done: true, ok }]
+                    : existing.map((t, i) => (i === idx ? { ...t, done: true, ok } : t));
+                return { ...m, tools: nextTools };
+              })
+            );
+          } else if (frame.event === "proposal.created") {
+            void refreshState();
+          } else if (frame.event === "llm.delta" && parsed.data?.delta) {
             const delta = parsed.data.delta;
             setMessages((prev) =>
               prev.map((m) =>
@@ -381,7 +428,27 @@ export function App() {
                   {m.role === "user" ? "Owner" : "Koda"}
                   {m.status && <span className="msg-status">{m.status}</span>}
                 </div>
-                <div>{m.content}</div>
+                {m.tools && m.tools.length > 0 && (
+                  <div className="tool-badges">
+                    {m.tools.map((t, idx) => (
+                      <span
+                        key={`${t.name}-${idx}`}
+                        className={`pill ${
+                          !t.done ? "pill-connecting" : t.ok ? "pill-ok" : "pill-degraded"
+                        }`}
+                      >
+                        {!t.done ? "⏳" : t.ok ? "✓" : "⚠"} {t.name}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {m.role === "assistant" ? (
+                  <div className="md-content">
+                    <Markdown remarkPlugins={[remarkGfm]}>{m.content}</Markdown>
+                  </div>
+                ) : (
+                  <div className="msg-text">{m.content}</div>
+                )}
               </div>
             ))}
           </div>
