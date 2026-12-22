@@ -37,7 +37,12 @@ async def _run_worker(settings: KodaSettings, consumer_name: str) -> None:
     repo = KodaRepository(settings.db_path)
     broker = RedisStreamBroker(settings.redis_url)
     await repo.initialize()
-    print(f"Starting koda worker ({consumer_name}) ...", flush=True)
+    llm_client = create_llm_client(settings)
+    print(
+        f"Starting koda worker ({consumer_name}) "
+        f"[llm={settings.llm_provider}:{settings.llm_model}] ...",
+        flush=True,
+    )
     try:
         connectors: list[AgentConnector] = [
             CleanKodaConnector(
@@ -53,7 +58,7 @@ async def _run_worker(settings: KodaSettings, consumer_name: str) -> None:
             settings=settings,
             repo=repo,
             broker=broker,
-            llm_client=create_llm_client(settings),
+            llm_client=llm_client,
             connectors=connectors,
             consumer_name=consumer_name,
         )

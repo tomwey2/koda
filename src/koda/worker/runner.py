@@ -22,7 +22,7 @@ from koda.domain.models import (
     StreamEventEnvelope,
     ToolScope,
 )
-from koda.llm.client import BudgetGuard, LLMClient, LLMMessage
+from koda.llm.client import BudgetGuard, LLMClient, LLMMessage, LLMToolCall
 from koda.storage.repository import KodaRepository
 from koda.streams.batcher import TokenBatcher
 from koda.streams.broker import StreamBroker, StreamEntry
@@ -377,7 +377,8 @@ class KodaWorker:
                 EventType.STEP_STARTED,
                 {"run_id": run_id, "step": step},
             )
-            pending_tool_call = None
+            step_text_chunks: list[str] = []
+            pending_tool_calls: list[LLMToolCall] = []
 
             async for chunk in self._llm.stream_chat(
                 messages,
@@ -393,46 +394,76 @@ class KodaWorker:
                     self._budget.record_spend(chunk.usage_cost_usd)
 
                 if chunk.tool_call is not None:
-                    pending_tool_call = chunk.tool_call
-                    break
+                    pending_tool_calls.append(chunk.tool_call)
+                    continue
 
                 if chunk.text:
+                    step_text_chunks.append(chunk.text)
                     accumulated_text.append(chunk.text)
                     await batcher.add(chunk.text)
 
             await batcher.flush()
 
-            if pending_tool_call is None:
+            if not pending_tool_calls:
                 break
 
-            await self._emit_run_event(
-                run_id,
-                EventType.TOOL_STARTED,
-                {"run_id": run_id, "tool": pending_tool_call.name},
-            )
-            result = await self._registry.invoke(
-                pending_tool_call.name,
-                pending_tool_call.arguments,
-            )
-            summary = {"tool": pending_tool_call.name, "ok": "error" not in result}
-            tool_summaries.append(summary)
-            await self._repo.update_run_status(
-                run_id,
-                RunStatus.RUNNING,
-                checkpoint={"step": step, "tool": pending_tool_call.name},
-            )
-            await self._emit_run_event(
-                run_id,
-                EventType.TOOL_COMPLETED,
-                {"run_id": run_id, "tool": pending_tool_call.name, "summary": summary},
-            )
+            # Append assistant message carrying tool_calls before tool results
+            # (required by OpenAI, Anthropic, Gemini, and Mistral chat APIs).
             messages.append(
                 LLMMessage(
-                    role="tool",
-                    tool_name=pending_tool_call.name,
-                    content=json.dumps(result),
+                    role="assistant",
+                    content="".join(step_text_chunks),
+                    tool_calls=pending_tool_calls,
                 )
             )
+
+            for tool_call in pending_tool_calls:
+                if await self._is_cancelled(run_id):
+                    await self._cancel_run(run_id)
+                    return
+
+                await self._emit_run_event(
+                    run_id,
+                    EventType.TOOL_STARTED,
+                    {"run_id": run_id, "tool": tool_call.name},
+                )
+                try:
+                    call_args = dict(tool_call.arguments)
+                    if tool_call.name == SafeToolRegistry.CREATE_PROPOSAL_TOOL_NAME and session_id:
+                        call_args.setdefault("session_id", session_id)
+                    result = await self._registry.invoke(tool_call.name, call_args)
+                except Exception as exc:
+                    result = {"error": str(exc)}
+
+                summary = {"tool": tool_call.name, "ok": "error" not in result}
+                tool_summaries.append(summary)
+                await self._repo.update_run_status(
+                    run_id,
+                    RunStatus.RUNNING,
+                    checkpoint={"step": step, "tool": tool_call.name},
+                )
+                if (
+                    tool_call.name == SafeToolRegistry.CREATE_PROPOSAL_TOOL_NAME
+                    and "proposal_id" in result
+                ):
+                    await self._emit_run_event(
+                        run_id,
+                        EventType.PROPOSAL_CREATED,
+                        {"run_id": run_id, **result},
+                    )
+                await self._emit_run_event(
+                    run_id,
+                    EventType.TOOL_COMPLETED,
+                    {"run_id": run_id, "tool": tool_call.name, "summary": summary},
+                )
+                messages.append(
+                    LLMMessage(
+                        role="tool",
+                        tool_name=tool_call.name,
+                        tool_call_id=tool_call.call_id,
+                        content=json.dumps(result),
+                    )
+                )
 
         final_text = "".join(accumulated_text).strip()
         if session_id:
