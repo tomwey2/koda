@@ -112,9 +112,9 @@ Downstream agents integrate via a strict Python `Protocol` separating **autonomo
 
 ```python
 class ToolScope(StrEnum):
-    READ = "read"                      # Safe for reactive chat & observer LLM
-    PROPOSE_ONLY = "propose_only"      # LLM may draft a proposal, never execute directly
-    EXECUTE_APPROVED = "exec_approved" # Callable ONLY by ProposalExecutor after owner approval
+    READ = "read"  # Safe for reactive chat & observer LLM
+    PROPOSE_ONLY = "propose_only"  # LLM may draft a proposal, never execute directly
+    EXECUTE_APPROVED = "exec_approved"  # Callable ONLY by ProposalExecutor after owner approval
 ```
 
 Each connector implements:

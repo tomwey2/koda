@@ -28,6 +28,31 @@ Koda completes the three-agent architecture triad:
 - [docs/interfaces.md](docs/interfaces.md) — Redis Streams topology, stateless API/SSE spec, connector contracts, proposal schema, and observer rules
 - [AGENTS.md](AGENTS.md) — Engineering invariants, security rules, and testing standards
 
+## Quickstart (Local Development)
+
+Requirements: `uv`, Python 3.12+, Node.js 22+, and Podman (or Docker) for Valkey/Redis.
+
+```bash
+# 1. Start local Valkey/Redis broker
+podman compose up -d
+
+# 2. Install Python dependencies and run offline verification suite
+uv sync --all-extras
+uv run pytest
+
+# 3. Build Web-UI SPA (served directly by koda-api)
+npm install --prefix web
+npm run build --prefix web
+
+# 4. Run decoupled Koda services (separate terminals)
+uv run koda api
+uv run koda worker
+uv run koda observer
+# Optional: uv run koda slack (requires KODA_SLACK_* env vars)
+```
+
+Copy [.env.example](.env.example) to `.env` to configure tokens, LLM provider, and downstream gateway URLs.
+
 ## Status
 
-Currently in **Phase 0 (Architecture & Contracts)**. Next milestone: verify exact `cleankoda --serve` and `flowkoda` contracts and scaffold **Phase 1 (Stateless API + Redis Streams + Worker/Observer + Read-Only Cockpit)**.
+**Phase 1 scaffold implemented & verified offline** (Stateless `koda-api` + Redis Streams + `koda-worker` + `koda-observer` + `koda-slack` + React/Vite Web-UI + offline security & resumable-SSE tests). Next milestone: verify live `cleankoda --serve` and `flowkoda` endpoint contracts and wire real LLM & Slack integration.

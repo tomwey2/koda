@@ -1,0 +1,368 @@
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { consumeResumableSse } from "./sse";
+
+interface AgentHealth {
+  agent_id: string;
+  reachable: boolean;
+  status: string;
+  detail?: string | null;
+}
+
+interface AgentSnapshot {
+  agent_id: string;
+  health: AgentHealth;
+  summary: Record<string, unknown>;
+  updated_at: string;
+}
+
+interface OverviewResponse {
+  agents: Record<string, AgentSnapshot>;
+  pending_proposals_count: number;
+  recent_findings_count: number;
+  generated_at: string;
+}
+
+interface ProposalRecord {
+  id: string;
+  status: string;
+  target_agent: string;
+  action_type: string;
+  risk_level: string;
+  title: string;
+  rationale: string;
+  payload: Record<string, unknown>;
+}
+
+interface ChatItem {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  status?: string;
+}
+
+const DEFAULT_TOKEN_KEY = "koda_owner_token";
+
+export function App() {
+  const [token, setToken] = useState<string>(
+    () => window.localStorage.getItem(DEFAULT_TOKEN_KEY) ?? "dev-local-owner-token"
+  );
+  const [cockpitStatus, setCockpitStatus] = useState<string>("disconnected");
+  const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [proposals, setProposals] = useState<ProposalRecord[]>([]);
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<ChatItem[]>([]);
+  const [prompt, setPrompt] = useState<string>("");
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const runAbortRef = useRef<AbortController | null>(null);
+
+  const authHeaders = useCallback(
+    () => ({
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    }),
+    [token]
+  );
+
+  const refreshState = useCallback(async () => {
+    try {
+      setErrorBanner(null);
+      const [ovRes, propRes] = await Promise.all([
+        fetch("/api/v1/overview", { headers: authHeaders() }),
+        fetch("/api/v1/proposals?status=PENDING", { headers: authHeaders() }),
+      ]);
+      if (!ovRes.ok || !propRes.ok) {
+        throw new Error(`Auth or API error (${ovRes.status}/${propRes.status})`);
+      }
+      setOverview((await ovRes.json()) as OverviewResponse);
+      setProposals((await propRes.json()) as ProposalRecord[]);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  }, [authHeaders]);
+
+  useEffect(() => {
+    window.localStorage.setItem(DEFAULT_TOKEN_KEY, token);
+    void refreshState();
+
+    const controller = new AbortController();
+    void consumeResumableSse({
+      url: "/api/v1/events",
+      token,
+      signal: controller.signal,
+      reconnect: true,
+      onStatus: (st) => setCockpitStatus(st),
+      onError: (err) => setErrorBanner(err.message),
+      onFrame: () => {
+        void refreshState();
+      },
+    });
+    return () => controller.abort();
+  }, [token, refreshState]);
+
+  const ensureSession = async (): Promise<string> => {
+    if (sessionId) {
+      return sessionId;
+    }
+    const res = await fetch("/api/v1/sessions", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ title: "Cockpit Chat" }),
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to create session (${res.status})`);
+    }
+    const created = (await res.json()) as { id: string };
+    setSessionId(created.id);
+    return created.id;
+  };
+
+  const handleSend = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = prompt.trim();
+    if (!trimmed || activeRunId) {
+      return;
+    }
+    setPrompt("");
+    setErrorBanner(null);
+
+    try {
+      const sid = await ensureSession();
+      const userItemId = `u_${Date.now()}`;
+      const assistantItemId = `a_${Date.now()}`;
+      setMessages((prev) => [
+        ...prev,
+        { id: userItemId, role: "user", content: trimmed },
+        { id: assistantItemId, role: "assistant", content: "", status: "QUEUED" },
+      ]);
+
+      const postRes = await fetch(`/api/v1/sessions/${sid}/messages`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ content: trimmed }),
+      });
+      if (!postRes.ok) {
+        throw new Error(`Failed to enqueue run (${postRes.status})`);
+      }
+      const accepted = (await postRes.json()) as { run_id: string; stream_url: string };
+      setActiveRunId(accepted.run_id);
+
+      const controller = new AbortController();
+      runAbortRef.current = controller;
+
+      await consumeResumableSse({
+        url: accepted.stream_url,
+        token,
+        signal: controller.signal,
+        reconnect: true,
+        onFrame: (frame) => {
+          const parsed = JSON.parse(frame.data) as {
+            event?: string;
+            data?: { delta?: string; error?: string; status?: string };
+          };
+          if (frame.event === "llm.delta" && parsed.data?.delta) {
+            const delta = parsed.data.delta;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantItemId
+                  ? { ...m, content: m.content + delta, status: "STREAMING" }
+                  : m
+              )
+            );
+          } else if (
+            frame.event === "run.completed" ||
+            frame.event === "run.failed" ||
+            frame.event === "run.cancelled"
+          ) {
+            controller.abort();
+            setActiveRunId(null);
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantItemId
+                  ? {
+                      ...m,
+                      content:
+                        m.content ||
+                        (parsed.data?.error ? `Error: ${parsed.data.error}` : "(completed)"),
+                      status: frame.event,
+                    }
+                  : m
+              )
+            );
+          }
+        },
+        onError: async (err) => {
+          setErrorBanner(`Stream interrupted (${err.message}), checking REST fallback...`);
+          const fallbackRes = await fetch(`/api/v1/runs/${accepted.run_id}`, {
+            headers: authHeaders(),
+          });
+          if (fallbackRes.ok) {
+            const runData = (await fallbackRes.json()) as {
+              status: string;
+              output_text?: string | null;
+            };
+            if (["COMPLETED", "FAILED", "CANCELLED"].includes(runData.status)) {
+              controller.abort();
+              setActiveRunId(null);
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantItemId
+                    ? { ...m, content: runData.output_text ?? m.content, status: runData.status }
+                    : m
+                )
+              );
+            }
+          }
+        },
+      });
+    } catch (err) {
+      setActiveRunId(null);
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCancelRun = async () => {
+    if (!activeRunId) {
+      return;
+    }
+    await fetch(`/api/v1/runs/${activeRunId}/cancel`, {
+      method: "POST",
+      headers: authHeaders(),
+    });
+  };
+
+  const handleProposalDecision = async (id: string, action: "approve" | "reject") => {
+    const res = await fetch(`/api/v1/proposals/${id}/${action}`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ comment: `${action}d via Web-UI Cockpit` }),
+    });
+    if (!res.ok) {
+      setErrorBanner(`Proposal ${action} failed (${res.status})`);
+      return;
+    }
+    await refreshState();
+  };
+
+  return (
+    <div className="layout">
+      <header className="topbar">
+        <div>
+          <h1>Koda Control Plane</h1>
+          <span className="subtitle">02 · Redis Streams + SSE · Single-Owner Cockpit</span>
+        </div>
+        <div className="auth-box">
+          <span className={`pill pill-${cockpitStatus}`}>SSE: {cockpitStatus}</span>
+          <input
+            type="password"
+            value={token}
+            onChange={(e) => setToken(e.target.value)}
+            placeholder="Owner Bearer Token"
+            aria-label="Owner Bearer Token"
+          />
+        </div>
+      </header>
+
+      {errorBanner && <div className="banner-error">{errorBanner}</div>}
+
+      <main className="grid">
+        <section className="panel">
+          <h2>Connected Agents</h2>
+          <div className="cards">
+            {["cleankoda", "flowkoda"].map((agentId) => {
+              const snap = overview?.agents[agentId];
+              return (
+                <div key={agentId} className="card">
+                  <div className="card-head">
+                    <strong>{agentId}</strong>
+                    <span className={`pill pill-${snap?.health.status ?? "offline"}`}>
+                      {snap?.health.status ?? "awaiting sync"}
+                    </span>
+                  </div>
+                  <p className="muted">{snap?.health.detail ?? "Observer not synced yet"}</p>
+                </div>
+              );
+            })}
+          </div>
+
+          <h2>Action Proposal Inbox ({proposals.length})</h2>
+          {proposals.length === 0 ? (
+            <p className="muted">No pending proposals. Koda operates in Observe → Propose mode.</p>
+          ) : (
+            <div className="proposals">
+              {proposals.map((prop) => (
+                <div key={prop.id} className="card">
+                  <div className="card-head">
+                    <strong>{prop.title}</strong>
+                    <span className="pill">{prop.risk_level}</span>
+                  </div>
+                  <p className="muted">{prop.rationale}</p>
+                  <pre className="code-block">
+                    {prop.target_agent} :: {prop.action_type}
+                    {"\n"}
+                    {JSON.stringify(prop.payload, null, 2)}
+                  </pre>
+                  <div className="actions">
+                    <button
+                      type="button"
+                      className="btn-approve"
+                      onClick={() => void handleProposalDecision(prop.id, "approve")}
+                    >
+                      Approve
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-reject"
+                      onClick={() => void handleProposalDecision(prop.id, "reject")}
+                    >
+                      Reject
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        <section className="panel chat-panel">
+          <h2>Assistant Console</h2>
+          <div className="chat-log">
+            {messages.length === 0 && (
+              <p className="muted">
+                Ask Koda about CleanKoda coding tasks or FlowKoda pending approvals.
+              </p>
+            )}
+            {messages.map((m) => (
+              <div key={m.id} className={`msg msg-${m.role}`}>
+                <div className="msg-role">
+                  {m.role === "user" ? "Owner" : "Koda"}
+                  {m.status && <span className="msg-status">{m.status}</span>}
+                </div>
+                <div>{m.content}</div>
+              </div>
+            ))}
+          </div>
+
+          <form className="chat-form" onSubmit={(e) => void handleSend(e)}>
+            <input
+              type="text"
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+              placeholder="Ask Koda (e.g., Check FlowKoda pending approvals)..."
+              disabled={Boolean(activeRunId)}
+            />
+            {activeRunId ? (
+              <button type="button" className="btn-reject" onClick={() => void handleCancelRun()}>
+                Cancel
+              </button>
+            ) : (
+              <button type="submit" className="btn-approve">
+                Send
+              </button>
+            )}
+          </form>
+        </section>
+      </main>
+    </div>
+  );
+}

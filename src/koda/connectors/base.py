@@ -1,0 +1,137 @@
+"""AgentConnector protocol and LLM-safe read-only tool registry."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from pydantic import BaseModel
+
+from koda.domain.models import (
+    AgentHealth,
+    AgentSnapshot,
+    OwnerIdentity,
+    ProposalRecord,
+    RiskLevel,
+    ToolScope,
+)
+
+
+class SecurityViolationError(RuntimeError):
+    """Raised when code attempts to violate Koda's Golden Boundary or HITL gate."""
+
+
+class ExecutionResult(BaseModel):
+    """Outcome of executing an owner-approved proposal on a downstream agent."""
+
+    succeeded: bool
+    summary: str
+    data: dict[str, Any] = {}
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """Metadata and async handler for a connector tool."""
+
+    name: str
+    description: str
+    scope: ToolScope
+    parameters_schema: dict[str, Any]
+    handler: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+
+
+@dataclass(frozen=True)
+class ProposalActionSpec:
+    """Registered schema for a human-approved mutating action."""
+
+    target_agent: str
+    action_type: str
+    description: str
+    default_risk: RiskLevel
+    required_fields: tuple[str, ...] = field(default_factory=tuple)
+
+
+class AgentConnector(Protocol):
+    """Uniform port implemented by CleanKoda, FlowKoda, and future connectors."""
+
+    agent_id: str
+
+    async def health(self) -> AgentHealth: ...
+
+    async def snapshot(self) -> AgentSnapshot: ...
+
+    def read_tools(self) -> list[ToolSpec]: ...
+
+    def supported_proposals(self) -> list[ProposalActionSpec]: ...
+
+    async def execute_approved_proposal(
+        self,
+        proposal: ProposalRecord,
+        actor: OwnerIdentity,
+    ) -> ExecutionResult: ...
+
+
+class SafeToolRegistry:
+    """LLM-facing tool registry enforcing the Observe -> Evaluate -> Propose boundary.
+
+    Only ToolScope.READ tools and Koda's built-in `create_action_proposal` tool
+    can ever be registered here. Mutating execution tools are strictly forbidden.
+    """
+
+    CREATE_PROPOSAL_TOOL_NAME = "create_action_proposal"
+
+    def __init__(self) -> None:
+        self._tools: dict[str, ToolSpec] = {}
+        self._proposal_specs: dict[tuple[str, str], ProposalActionSpec] = {}
+
+    def register_tool(self, tool: ToolSpec) -> None:
+        """Register a tool for LLM use; rejects any non-READ tool."""
+        if tool.scope is not ToolScope.READ and not (
+            tool.name == self.CREATE_PROPOSAL_TOOL_NAME and tool.scope is ToolScope.PROPOSE_ONLY
+        ):
+            raise SecurityViolationError(
+                f"Refusing to expose non-READ tool {tool.name!r} (scope={tool.scope.value}) to LLM"
+            )
+        self._tools[tool.name] = tool
+
+    def register_connector(self, connector: AgentConnector) -> None:
+        """Register all READ tools and supported proposal specs from a connector."""
+        for tool in connector.read_tools():
+            self.register_tool(tool)
+        for spec in connector.supported_proposals():
+            self._proposal_specs[(spec.target_agent, spec.action_type)] = spec
+
+    def list_tools(self) -> list[ToolSpec]:
+        return list(self._tools.values())
+
+    def get_tool(self, name: str) -> ToolSpec | None:
+        return self._tools.get(name)
+
+    def validate_proposal_spec(
+        self,
+        target_agent: str,
+        action_type: str,
+        payload: dict[str, Any],
+    ) -> ProposalActionSpec:
+        """Validate that a drafted proposal matches a registered action spec."""
+        spec = self._proposal_specs.get((target_agent, action_type))
+        if spec is None:
+            raise ValueError(f"Unsupported proposal action ({target_agent!r}, {action_type!r})")
+        missing = [field for field in spec.required_fields if field not in payload]
+        if missing:
+            raise ValueError(
+                f"Proposal payload for {action_type!r} missing required fields: {missing}"
+            )
+        return spec
+
+    async def invoke(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        tool = self._tools.get(name)
+        if tool is None:
+            raise KeyError(f"Unknown LLM tool: {name!r}")
+        if tool.scope is ToolScope.EXECUTE_APPROVED:
+            raise SecurityViolationError(
+                f"Direct LLM invocation of EXECUTE_APPROVED tool {name!r} is forbidden"
+            )
+        return await tool.handler(arguments)
