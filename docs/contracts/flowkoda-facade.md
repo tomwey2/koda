@@ -102,6 +102,29 @@ Runs FlowKoda's hash-chained audit trail verification (same logic as `uv run flo
 }
 ```
 
+### 6. `GET /api/v1/audit/events`
+
+Returns recent sanitized audit events (`?workflow=<name>&key=<key>&limit=50`). Untrusted free-text fields in event payloads are stripped server-side.
+
+### 7. `GET /api/v1/budget`
+
+Returns daily LLM spend against configured EUR cost budgets (and optional per-workflow spend via `?workflow=<name>&key=<key>`).
+
+---
+
+## Scoped Streamable HTTP MCP Endpoints
+
+Hosted on the same `flowkoda serve` Starlette process, backed by the same `FlowKodaControlService` and protected by the same `Authorization: Bearer <token>` middleware (stateless Streamable HTTP JSON-RPC):
+
+| Endpoint | Scope | Exposed MCP Tools | Intended Consumers |
+| :--- | :--- | :--- | :--- |
+| `POST /mcp/read` | `read` | `list_workflows`, `get_workflow_status`, `list_pending_approvals`, `query_audit_events`, `verify_audit_chain`, `get_budget_usage` | `koda-worker` (`ToolScope.READ`), read-only external agents |
+| `POST /mcp/submit` | `submit` | `submit_workflow` | `koda-worker` (translated to `ProposalActionSpec`, never direct LLM tool) |
+| `POST /mcp/hitl` | `hitl` | `record_approval` (`destructiveHint=true`, requires `by`) | Owner-authenticated HITL proxies (`koda-worker` `ProposalExecutor`) |
+| `POST /mcp` | `read-submit` | All `read` tools + `submit_workflow` (**excludes** `record_approval`) | External AI agents (Claude, Cursor, Antigravity) |
+
+Local stdio transport is also available via `uv run flowkoda mcp --scope read|submit|read-submit|hitl`.
+
 ---
 
 ## HITL-Gated Write Endpoints (`ToolScope.EXECUTE_APPROVED`)

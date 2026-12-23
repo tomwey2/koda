@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel
 
@@ -51,6 +51,7 @@ class ProposalActionSpec:
     description: str
     default_risk: RiskLevel
     required_fields: tuple[str, ...] = field(default_factory=tuple)
+    parameters_schema: dict[str, Any] = field(default_factory=dict)
 
 
 class AgentConnector(Protocol):
@@ -73,6 +74,13 @@ class AgentConnector(Protocol):
     ) -> ExecutionResult: ...
 
 
+@runtime_checkable
+class DynamicCapabilityConnector(Protocol):
+    """Optional mixin for connectors that discover tools/actions dynamically (e.g. via MCP)."""
+
+    async def refresh_capabilities(self) -> bool: ...
+
+
 class SafeToolRegistry:
     """LLM-facing tool registry enforcing the Observe -> Evaluate -> Propose boundary.
 
@@ -84,9 +92,10 @@ class SafeToolRegistry:
 
     def __init__(self) -> None:
         self._tools: dict[str, ToolSpec] = {}
+        self._tool_owners: dict[str, str] = {}
         self._proposal_specs: dict[tuple[str, str], ProposalActionSpec] = {}
 
-    def register_tool(self, tool: ToolSpec) -> None:
+    def register_tool(self, tool: ToolSpec, *, owner_agent: str | None = None) -> None:
         """Register a tool for LLM use; rejects any non-READ tool."""
         if tool.scope is not ToolScope.READ and not (
             tool.name == self.CREATE_PROPOSAL_TOOL_NAME and tool.scope is ToolScope.PROPOSE_ONLY
@@ -95,11 +104,23 @@ class SafeToolRegistry:
                 f"Refusing to expose non-READ tool {tool.name!r} (scope={tool.scope.value}) to LLM"
             )
         self._tools[tool.name] = tool
+        if owner_agent is not None:
+            self._tool_owners[tool.name] = owner_agent
 
     def register_connector(self, connector: AgentConnector) -> None:
-        """Register all READ tools and supported proposal specs from a connector."""
+        """Register (or refresh) all READ tools and supported proposal specs from a connector."""
+        agent_id = connector.agent_id
+        stale_tools = [name for name, owner in self._tool_owners.items() if owner == agent_id]
+        for name in stale_tools:
+            self._tools.pop(name, None)
+            self._tool_owners.pop(name, None)
+
+        stale_specs = [key for key in self._proposal_specs if key[0] == agent_id]
+        for key in stale_specs:
+            self._proposal_specs.pop(key, None)
+
         for tool in connector.read_tools():
-            self.register_tool(tool)
+            self.register_tool(tool, owner_agent=agent_id)
         for spec in connector.supported_proposals():
             self._proposal_specs[(spec.target_agent, spec.action_type)] = spec
 

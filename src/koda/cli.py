@@ -53,6 +53,7 @@ async def _run_worker(settings: KodaSettings, consumer_name: str) -> None:
             FlowKodaConnector(
                 settings.flowkoda_base_url,
                 api_token=settings.flowkoda_api_token.get_secret_value(),
+                use_mcp_discovery=settings.flowkoda_mcp_enabled,
             ),
         ]
         worker = KodaWorker(
@@ -88,6 +89,7 @@ async def _run_observer(settings: KodaSettings) -> None:
             flowkoda=FlowKodaConnector(
                 settings.flowkoda_base_url,
                 api_token=settings.flowkoda_api_token.get_secret_value(),
+                use_mcp_discovery=False,
             ),
             poll_interval_seconds=settings.observer_poll_interval_seconds,
             cooldown_seconds=settings.observer_cooldown_seconds,

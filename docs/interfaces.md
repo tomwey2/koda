@@ -182,11 +182,16 @@ CleanKoda runs as a standalone **HTTP + Resumable SSE Control-Plane Gateway** (`
 
 FlowKoda is a durable business-workflow engine (Restate + PostgreSQL + hash-chained audit trail).
 
-### 5.1 Transport Options
+### 5.1 Transport Options (Hybrid REST + Scoped MCP)
 
-The `FlowKodaConnector` talks to FlowKoda's local Read/Control HTTP facade (default `http://127.0.0.1:8788`, binding localhost / internal Podman network).
+The `FlowKodaConnector` talks to FlowKoda's local Read/Control HTTP Facade & Scoped MCP Gateway (default `http://127.0.0.1:8788`, binding localhost / internal Podman network):
 
-- **Full HTTP JSON Contract:** See [docs/contracts/flowkoda-facade.md](contracts/flowkoda-facade.md) for exact routes, request/response schemas, `Idempotency-Key` headers, and untrusted-text rules.
+- **Deterministic Observer (`koda-observer`):** Uses stateless REST routes (`GET /health`, `/api/v1/workflows`, `/api/v1/approvals/pending`, `/api/v1/audit/verify`) for reliable health probes and typed watchdog rules.
+- **Worker LLM & Proposal Execution (`koda-worker`):** Dynamically discovers FlowKoda capabilities via FlowKoda's scoped Streamable HTTP MCP endpoints (`/mcp/read`, `/mcp/submit`, `/mcp/hitl`) when `KODA_FLOWKODA_MCP_ENABLED=true`, with graceful fallback to REST when FlowKoda is offline or running a REST-only build.
+  - Tools discovered from `/mcp/read` are registered strictly as `ToolScope.READ` in `SafeToolRegistry` (with client- and server-side untrusted-field stripping).
+  - Tools discovered from `/mcp/submit` and `/mcp/hitl` are **never** exposed as directly callable LLM tools; they are translated into HITL-gated `ProposalActionSpec` entries (fail-closed risk: `HIGH` for destructive/HITL tools, `MEDIUM` otherwise) and executed only by `ProposalExecutor` with Koda-injected `OwnerIdentity` and `Idempotency-Key`.
+- **External AI Agents:** May connect directly to FlowKoda's default Streamable HTTP `/mcp` endpoint or `flowkoda mcp --scope read-submit` (stdio), which exposes `READ` + `submit_workflow` while strictly excluding `record_approval`.
+- **Full HTTP JSON & Scoped MCP Contract:** See [docs/contracts/flowkoda-facade.md](contracts/flowkoda-facade.md) for exact routes, MCP scopes, request/response schemas, `Idempotency-Key` headers, and untrusted-text rules.
 
 ### 5.2 Capability Mapping
 

@@ -1,12 +1,14 @@
-"""FlowKoda read/status and HITL-proxy connector with untrusted-data isolation."""
+"""FlowKoda hybrid REST (observer) + Scoped MCP (dynamic worker) connector."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
 from koda.connectors.base import ExecutionResult, ProposalActionSpec, ToolSpec
+from koda.connectors.mcp_client import McpHttpClient, McpHttpError, McpToolDefinition
 from koda.domain.models import (
     AgentHealth,
     AgentSnapshot,
@@ -27,6 +29,26 @@ UNTRUSTED_TEXT_FIELDS: frozenset[str] = frozenset(
     }
 )
 
+# Fields strictly populated by Koda's ProposalExecutor from OwnerIdentity & proposal metadata.
+# They are excluded from LLM-supplied proposal schemas and overwritten at execution time so
+# an LLM can never spoof human approver identities or idempotency keys.
+SERVER_INJECTED_ACTION_FIELDS: frozenset[str] = frozenset(
+    {
+        "by",
+        "submitted_by",
+        "via",
+        "channel",
+        "idempotency_key",
+    }
+)
+
+
+@dataclass(frozen=True)
+class _McpActionRoute:
+    endpoint_path: str
+    tool_name: str
+    schema_properties: frozenset[str]
+
 
 def strip_untrusted_fields(data: Any) -> Any:
     """Strip untrusted external free-text fields by default to mitigate prompt injection."""
@@ -43,8 +65,37 @@ def strip_untrusted_fields(data: Any) -> Any:
     return data
 
 
+def _sanitize_proposal_schema(
+    input_schema: dict[str, Any],
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Strip Koda-injected identity fields from an MCP action's input schema."""
+    raw_props = input_schema.get("properties")
+    props: dict[str, Any] = (
+        {str(k): v for k, v in raw_props.items() if str(k) not in SERVER_INJECTED_ACTION_FIELDS}
+        if isinstance(raw_props, dict)
+        else {}
+    )
+    raw_required = input_schema.get("required")
+    required = tuple(
+        str(field)
+        for field in (raw_required if isinstance(raw_required, list) else [])
+        if str(field) not in SERVER_INJECTED_ACTION_FIELDS
+    )
+    cleaned: dict[str, Any] = {"type": "object", "properties": props}
+    if required:
+        cleaned["required"] = list(required)
+    return cleaned, required
+
+
 class FlowKodaConnector:
-    """Adapter for FlowKoda business-workflow status, approvals, and audit checks."""
+    """Hybrid adapter for FlowKoda business-workflow observation, MCP discovery, and HITL proxy.
+
+    - Deterministic observer path (`health`, `snapshot`) uses stateless REST routes.
+    - Worker LLM path (`read_tools`, `supported_proposals`, `execute_approved_proposal`) can
+      dynamically discover tools from FlowKoda's scoped Streamable HTTP MCP endpoints
+      (`/mcp/read`, `/mcp/submit`, `/mcp/hitl`), while strictly preserving Koda's
+      `Observe -> Evaluate -> Propose` security boundary and falling back cleanly to REST.
+    """
 
     agent_id = "flowkoda"
 
@@ -53,6 +104,10 @@ class FlowKodaConnector:
     APPROVALS_PATH = "/api/v1/approvals/pending"
     AUDIT_VERIFY_PATH = "/api/v1/audit/verify"
 
+    MCP_READ_PATH = "/mcp/read"
+    MCP_SUBMIT_PATH = "/mcp/submit"
+    MCP_HITL_PATH = "/mcp/hitl"
+
     def __init__(
         self,
         base_url: str,
@@ -60,11 +115,22 @@ class FlowKodaConnector:
         api_token: str = "",
         client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 10.0,
+        use_mcp_discovery: bool = True,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._api_token = api_token
         self._external_client = client
         self._timeout = timeout_seconds
+        self._use_mcp_discovery = use_mcp_discovery
+
+        self._discovered_read_tools: list[ToolSpec] | None = None
+        self._discovered_proposals: list[ProposalActionSpec] | None = None
+        self._mcp_action_routes: dict[str, _McpActionRoute] = {}
+
+    @property
+    def mcp_discovered(self) -> bool:
+        """Return True when live MCP tool discovery has succeeded."""
+        return self._discovered_read_tools is not None
 
     def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -76,6 +142,102 @@ class FlowKodaConnector:
         if self._external_client is not None:
             return self._external_client
         return httpx.AsyncClient(base_url=self._base_url, timeout=self._timeout)
+
+    def _mcp_client(self, endpoint_path: str) -> McpHttpClient:
+        return McpHttpClient(
+            self._base_url,
+            endpoint_path,
+            api_token=self._api_token,
+            client=self._external_client,
+            timeout_seconds=self._timeout,
+        )
+
+    async def refresh_capabilities(self) -> bool:
+        """Dynamically discover READ tools and HITL-gated action specs via FlowKoda's scoped MCP.
+
+        Returns True when MCP discovery succeeded, or False when falling back to static REST
+        capabilities (for example when FlowKoda is offline or running a REST-only facade).
+        """
+        if not self._use_mcp_discovery:
+            return False
+
+        read_client = self._mcp_client(self.MCP_READ_PATH)
+        try:
+            mcp_read_defs = await read_client.list_tools()
+        except McpHttpError:
+            return False
+
+        discovered_read: list[ToolSpec] = [
+            self._build_mcp_read_tool_spec(tool_def) for tool_def in mcp_read_defs
+        ]
+
+        discovered_proposals: list[ProposalActionSpec] = []
+        action_routes: dict[str, _McpActionRoute] = {}
+
+        for endpoint_path in (self.MCP_SUBMIT_PATH, self.MCP_HITL_PATH):
+            action_client = self._mcp_client(endpoint_path)
+            try:
+                mcp_action_defs = await action_client.list_tools()
+            except McpHttpError:
+                continue
+
+            for tool_def in mcp_action_defs:
+                action_type = f"{self.agent_id}.{tool_def.name}"
+                cleaned_schema, required_fields = _sanitize_proposal_schema(tool_def.input_schema)
+                # Fail-closed risk classification for dynamically discovered write tools
+                risk = (
+                    RiskLevel.HIGH
+                    if (tool_def.destructive_hint or endpoint_path == self.MCP_HITL_PATH)
+                    else RiskLevel.MEDIUM
+                )
+                discovered_proposals.append(
+                    ProposalActionSpec(
+                        target_agent=self.agent_id,
+                        action_type=action_type,
+                        description=tool_def.description
+                        or f"Execute FlowKoda MCP action {tool_def.name!r} after owner approval.",
+                        default_risk=risk,
+                        required_fields=required_fields,
+                        parameters_schema=cleaned_schema,
+                    )
+                )
+                raw_props = tool_def.input_schema.get("properties")
+                prop_names = (
+                    frozenset(str(k) for k in raw_props)
+                    if isinstance(raw_props, dict)
+                    else frozenset()
+                )
+                action_routes[action_type] = _McpActionRoute(
+                    endpoint_path=endpoint_path,
+                    tool_name=tool_def.name,
+                    schema_properties=prop_names,
+                )
+
+        self._discovered_read_tools = discovered_read
+        if discovered_proposals:
+            self._discovered_proposals = discovered_proposals
+            self._mcp_action_routes = action_routes
+        return True
+
+    def _build_mcp_read_tool_spec(self, tool_def: McpToolDefinition) -> ToolSpec:
+        tool_name = tool_def.name
+
+        async def _invoke_mcp_read(args: dict[str, Any]) -> dict[str, Any]:
+            mcp = self._mcp_client(self.MCP_READ_PATH)
+            try:
+                raw = await mcp.call_tool(tool_name, args)
+                cleaned = strip_untrusted_fields(raw)
+                return cleaned if isinstance(cleaned, dict) else {"items": cleaned}
+            except Exception as exc:
+                return {"error": str(exc), "degraded": True}
+
+        return ToolSpec(
+            name=f"{self.agent_id}.{tool_name}",
+            description=tool_def.description or f"Read-only FlowKoda MCP tool {tool_name!r}.",
+            scope=ToolScope.READ,
+            parameters_schema=tool_def.input_schema,
+            handler=_invoke_mcp_read,
+        )
 
     async def health(self) -> AgentHealth:
         own_client = self._external_client is None
@@ -171,6 +333,9 @@ class FlowKodaConnector:
         )
 
     def read_tools(self) -> list[ToolSpec]:
+        if self._discovered_read_tools is not None:
+            return list(self._discovered_read_tools)
+
         async def _list_wf(_args: dict[str, Any]) -> dict[str, Any]:
             return await self.list_workflows()
 
@@ -222,6 +387,9 @@ class FlowKodaConnector:
         ]
 
     def supported_proposals(self) -> list[ProposalActionSpec]:
+        if self._discovered_proposals is not None:
+            return list(self._discovered_proposals)
+
         return [
             ProposalActionSpec(
                 target_agent=self.agent_id,
@@ -239,12 +407,57 @@ class FlowKodaConnector:
             ),
         ]
 
+    async def _execute_via_mcp(
+        self,
+        route: _McpActionRoute,
+        proposal: ProposalRecord,
+        actor: OwnerIdentity,
+    ) -> ExecutionResult:
+        arguments: dict[str, Any] = {
+            str(k): v
+            for k, v in proposal.payload.items()
+            if str(k) not in SERVER_INJECTED_ACTION_FIELDS
+        }
+        if "by" in route.schema_properties or route.endpoint_path == self.MCP_HITL_PATH:
+            arguments["by"] = actor.owner_id
+        if "submitted_by" in route.schema_properties:
+            arguments["submitted_by"] = actor.owner_id
+        if "via" in route.schema_properties:
+            arguments["via"] = actor.via
+        if "channel" in route.schema_properties:
+            arguments["channel"] = actor.channel
+        if "idempotency_key" in route.schema_properties:
+            arguments["idempotency_key"] = proposal.idempotency_key
+
+        mcp = self._mcp_client(route.endpoint_path)
+        try:
+            data = await mcp.call_tool(
+                route.tool_name,
+                arguments,
+                idempotency_key=proposal.idempotency_key,
+            )
+            return ExecutionResult(
+                succeeded=True,
+                summary=f"Executed FlowKoda MCP action {route.tool_name} by {actor.owner_id}",
+                data=data,
+            )
+        except Exception as exc:
+            return ExecutionResult(
+                succeeded=False,
+                summary=f"FlowKoda MCP execution failed: {exc}",
+                error=str(exc),
+            )
+
     async def execute_approved_proposal(
         self,
         proposal: ProposalRecord,
         actor: OwnerIdentity,
     ) -> ExecutionResult:
         """Execute an owner-approved FlowKoda action preserving owner identity & via:koda."""
+        mcp_route = self._mcp_action_routes.get(proposal.action_type)
+        if mcp_route is not None:
+            return await self._execute_via_mcp(mcp_route, proposal, actor)
+
         own_client = self._external_client is None
         client = self._client()
         headers = self._headers()

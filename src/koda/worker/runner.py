@@ -7,7 +7,13 @@ import json
 from typing import Any
 
 from koda.config import KodaSettings
-from koda.connectors.base import AgentConnector, SafeToolRegistry, SecurityViolationError, ToolSpec
+from koda.connectors.base import (
+    AgentConnector,
+    DynamicCapabilityConnector,
+    SafeToolRegistry,
+    SecurityViolationError,
+    ToolSpec,
+)
 from koda.domain.models import (
     AuditEntry,
     CommandEnvelope,
@@ -231,8 +237,25 @@ class KodaWorker:
             )
         )
 
+    async def refresh_connector_capabilities(self) -> bool:
+        """Refresh dynamically discovered tools/proposal specs (e.g. FlowKoda MCP) safely."""
+        changed = False
+        for connector in self._connectors.values():
+            if isinstance(connector, DynamicCapabilityConnector):
+                try:
+                    updated = await connector.refresh_capabilities()
+                except Exception:
+                    updated = False
+                if updated:
+                    self._registry.register_connector(connector)
+                    changed = True
+        if changed:
+            self._register_builtin_proposal_tool()
+        return changed
+
     async def initialize(self) -> None:
         await self._broker.ensure_group(COMMANDS_STREAM, WORKER_GROUP, start_id="0-0")
+        await self.refresh_connector_capabilities()
 
     async def _emit_run_event(
         self,

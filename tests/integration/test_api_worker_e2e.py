@@ -429,7 +429,11 @@ async def test_proposal_approval_api_enqueues_and_executes_once(
             httpx.AsyncClient(transport=fk_transport, base_url="http://flowkoda.test") as fk_http,
             httpx.AsyncClient(transport=api_transport, base_url="http://koda.test") as client,
         ):
-            flowkoda = FlowKodaConnector("http://flowkoda.test", client=fk_http)
+            flowkoda = FlowKodaConnector(
+                "http://flowkoda.test",
+                client=fk_http,
+                use_mcp_discovery=False,
+            )
             worker = KodaWorker(
                 settings=settings,
                 repo=repo,

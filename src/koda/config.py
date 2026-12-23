@@ -55,6 +55,7 @@ class KodaSettings(BaseSettings):
     cleankoda_api_token: SecretStr = SecretStr("")
     flowkoda_base_url: str = "http://127.0.0.1:8788"
     flowkoda_api_token: SecretStr = SecretStr("")
+    flowkoda_mcp_enabled: bool = True
 
     # Deterministic Observer & Watchdog (Phase 2)
     observer_poll_interval_seconds: float = 10.0
