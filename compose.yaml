@@ -1,6 +1,26 @@
+x-koda-base: &koda-base
+  build:
+    context: .
+    dockerfile: Containerfile
+  image: localhost/koda:dev
+  restart: unless-stopped
+  userns_mode: keep-id
+  env_file:
+    - .env
+  environment:
+    KODA_DB_PATH: /app/data/koda.db
+  volumes:
+    - ./src:/app/src:ro,z
+    - ./data:/app/data:z
+  depends_on:
+    valkey:
+      condition: service_healthy
+
 services:
   valkey:
     image: docker.io/valkey/valkey:8-alpine
+    container_name: koda-valkey
+    restart: unless-stopped
     command: ["valkey-server", "--appendonly", "yes", "--save", "60", "1"]
     ports:
       - "127.0.0.1:6379:6379"
@@ -11,6 +31,52 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
+
+  koda-api:
+    <<: *koda-base
+    container_name: koda-api
+    command: ["api"]
+    ports:
+      - "127.0.0.1:8780:8780"
+    environment:
+      KODA_DB_PATH: /app/data/koda.db
+      KODA_HOST: 0.0.0.0
+      KODA_REDIS_URL: redis://valkey:6379/0
+    volumes:
+      - ./src:/app/src:ro,z
+      - ./data:/app/data:z
+      - ./web/dist:/app/web/dist:ro,z
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8780/api/v1/health', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  koda-worker:
+    <<: *koda-base
+    container_name: koda-worker
+    network_mode: host
+    command: ["worker", "--consumer", "worker-1"]
+
+  koda-observer:
+    <<: *koda-base
+    container_name: koda-observer
+    network_mode: host
+    command: ["observer"]
+
+  koda-slack:
+    <<: *koda-base
+    container_name: koda-slack
+    network_mode: host
+    command: ["slack"]
+    profiles:
+      - slack
 
 volumes:
   koda_valkey_data:

@@ -30,11 +30,34 @@ Koda completes the three-agent architecture triad:
 
 ## Quickstart (Local Development)
 
-Requirements: `uv`, Python 3.12+, Node.js 22+, and Podman (or Docker) for Valkey/Redis.
+Requirements: `uv`, Python 3.12+, Node.js 22+, and Podman (or Docker).
+
+Copy [.env.example](.env.example) to `.env` to configure tokens, LLM provider, and downstream gateway URLs.
+
+### Option A: Podman Compose / GNOME Pods (Recommended)
+
+`compose.yaml` runs `koda-valkey`, `koda-api`, `koda-worker`, and `koda-observer` as separate containers sharing a single image (`localhost/koda:dev`) with `./src`, `./data`, and `./web/dist` bind-mounted (`:z` for Fedora SELinux).
 
 ```bash
-# 1. Start local Valkey/Redis broker
-podman compose up -d
+# 1. Build Web-UI SPA once (served directly by koda-api)
+npm install --prefix web
+npm run build --prefix web
+
+# 2. Build image and start Valkey + API + Worker + Observer
+podman compose up -d --build
+
+# Optional: also start Slack Socket Mode container (requires KODA_SLACK_* in .env)
+podman compose --profile slack up -d
+```
+
+- After Python code changes under `src/`, simply click **Restart** in **GNOME Pods** (or run `podman compose restart koda-api koda-worker koda-observer`) — no image rebuild required.
+- Rebuild (`podman compose build`) only when `pyproject.toml` or `uv.lock` changes.
+
+### Option B: Run Services Directly in Terminals
+
+```bash
+# 1. Start only Valkey/Redis broker
+podman compose up -d valkey
 
 # 2. Install Python dependencies and run offline verification suite
 uv sync --all-extras
@@ -50,8 +73,6 @@ uv run koda worker
 uv run koda observer
 # Optional: uv run koda slack (requires KODA_SLACK_* env vars)
 ```
-
-Copy [.env.example](.env.example) to `.env` to configure tokens, LLM provider, and downstream gateway URLs.
 
 ## Status
 
