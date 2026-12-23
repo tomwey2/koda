@@ -32,9 +32,9 @@ services:
       timeout: 3s
       retries: 5
 
-  koda-api:
+  koda:
     <<: *koda-base
-    container_name: koda-api
+    container_name: koda
     command: ["api"]
     ports:
       - "127.0.0.1:8780:8780"

@@ -36,7 +36,7 @@ Copy [.env.example](.env.example) to `.env` to configure tokens, LLM provider, a
 
 ### Option A: Podman Compose / GNOME Pods (Recommended)
 
-`compose.yaml` runs `koda-valkey`, `koda-api`, `koda-worker`, and `koda-observer` as separate containers sharing a single image (`localhost/koda:dev`) with `./src`, `./data`, and `./web/dist` bind-mounted (`:z` for Fedora SELinux).
+`compose.yaml` runs `koda` (stateless API/SSE bridge + Web-UI), `koda-worker`, `koda-observer`, and `koda-valkey` as separate containers sharing a single image (`localhost/koda:dev`) with `./src`, `./data`, and `./web/dist` bind-mounted (`:z` for Fedora SELinux).
 
 ```bash
 # 1. Build Web-UI SPA once (served directly by koda-api)
@@ -50,7 +50,7 @@ podman compose up -d --build
 podman compose --profile slack up -d
 ```
 
-- After Python code changes under `src/`, simply click **Restart** in **GNOME Pods** (or run `podman compose restart koda-api koda-worker koda-observer`) — no image rebuild required.
+- After Python code changes under `src/`, simply click **Restart** in **GNOME Pods** (or run `podman compose restart koda koda-worker koda-observer`) — no image rebuild required.
 - Rebuild (`podman compose build`) only when `pyproject.toml` or `uv.lock` changes.
 
 ### Option B: Run Services Directly in Terminals
